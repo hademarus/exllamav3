@@ -1,0 +1,508 @@
+"""Runtime control vectors (GLP v1/v2/v3 projective and llama.cpp additive GGUF v3).
+
+Supports fail-closed loading of GGUF v3 control-vector containers (`.glp`, `.gglp`, `.gguf`)
+using only the Python standard library, NumPy, and PyTorch. Applies per-layer residual-stream
+projections (`h <- h - sum_j alpha_{L,j} (h . d_{L,j}) d_{L,j}`) or additive offsets
+(`h <- h + sum_j alpha_{L,j} v_{L,j}`) strictly in float32, including multi-stream
+hyper-connection architectures.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import re
+import struct
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+_GGUF_SCALAR_SIZE = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_SCALAR_FMT = {
+    0: "<B",
+    1: "<b",
+    2: "<H",
+    3: "<h",
+    4: "<I",
+    5: "<i",
+    6: "<f",
+    7: "<B",
+    10: "<Q",
+    11: "<q",
+    12: "<d",
+}
+_DIRECTION_RE = re.compile(r"direction\.(\d+)(?:\.(\d+))?")
+_VALID_HOOK_POINTS = frozenset(
+    {
+        "residual_stream_post_layer",
+        "ffn_out_pre_residual",
+        "attn_out_pre_residual",
+        "hc_fold_pre_engram",
+    }
+)
+_SUPPORTED_APPLY_HOOKS = frozenset({"residual_stream_post_layer"})
+
+
+class ControlVectorError(ValueError):
+    """Raised when a control-vector file fails fail-closed specification validation."""
+
+
+def _read_gguf_v3_bytes(data: bytes, source_label: str) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Minimal dependency-free GGUF v3 reader for float32 1-D control-vector tensors."""
+    if len(data) < 24 or data[:4] != b"GGUF":
+        raise ControlVectorError(f"{source_label}: invalid magic header (expected GGUF)")
+    ver, n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
+    if ver != 3:
+        raise ControlVectorError(f"{source_label}: GGUF version {ver}, expected 3")
+    off = 24
+
+    def rd_string(pos: int) -> tuple[str, int]:
+        (n,) = struct.unpack_from("<Q", data, pos)
+        pos += 8
+        return data[pos : pos + n].decode("utf-8"), pos + n
+
+    meta: dict[str, Any] = {}
+    for _ in range(n_kv):
+        key, off = rd_string(off)
+        (vtype,) = struct.unpack_from("<I", data, off)
+        off += 4
+        if vtype == 8:
+            val, off = rd_string(off)
+        elif vtype == 9:
+            etype, cnt = struct.unpack_from("<IQ", data, off)
+            off += 12
+            if etype == 8:
+                arr_s: list[str] = []
+                for _ in range(cnt):
+                    s, off = rd_string(off)
+                    arr_s.append(s)
+                val = arr_s
+            else:
+                val = struct.unpack_from(f"<{cnt}{_GGUF_SCALAR_FMT[etype][1]}", data, off)
+                off += _GGUF_SCALAR_SIZE[etype] * cnt
+        elif vtype == 7:
+            (bval,) = struct.unpack_from("<B", data, off)
+            off += 1
+            val = bool(bval)
+        else:
+            (val,) = struct.unpack_from(_GGUF_SCALAR_FMT[vtype], data, off)
+            off += _GGUF_SCALAR_SIZE[vtype]
+        meta[key] = val
+
+    infos: list[tuple[str, tuple[int, ...], int, int]] = []
+    for _ in range(n_tensors):
+        name, off = rd_string(off)
+        (nd,) = struct.unpack_from("<I", data, off)
+        off += 4
+        dims = struct.unpack_from(f"<{nd}Q", data, off)
+        off += 8 * nd
+        (ttype,) = struct.unpack_from("<I", data, off)
+        off += 4
+        (toff,) = struct.unpack_from("<Q", data, off)
+        off += 8
+        infos.append((name, dims, ttype, toff))
+
+    align = int(meta.get("general.alignment", 32))
+    base = (off + align - 1) // align * align
+    tensors: dict[str, np.ndarray] = {}
+    for name, dims, ttype, toff in infos:
+        if ttype != 0:
+            raise ControlVectorError(f"{source_label}: tensor {name!r} is not F32 (type={ttype})")
+        numel = 1
+        for d in dims:
+            numel *= d
+        tensors[name] = np.frombuffer(
+            data, dtype="<f4", count=numel, offset=base + toff
+        ).copy()
+    return meta, tensors
+
+
+def _as_int(val: Any, default: int) -> int:
+    if val is None or val == "":
+        return default
+    return int(float(str(val)))
+
+
+def _parse_dir_scales(raw: Any, rank: int) -> list[float]:
+    if raw is None or raw == "":
+        return [1.0] * rank
+    parts = [float(x.strip()) for x in str(raw).split(",") if x.strip()]
+    if len(parts) != rank or not all(np.isfinite(p) for p in parts):
+        raise ControlVectorError(f"Invalid glp.dir_scales={raw!r} for rank={rank}")
+    return parts
+
+
+def _parse_layer_scales(raw: Any) -> dict[int, float]:
+    if raw is None or raw == "":
+        return {}
+    out: dict[int, float] = {}
+    for tok in str(raw).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        if ":" not in s:
+            raise ControlVectorError(f"Malformed glp.layer_scales entry {s!r}")
+        k_s, v_s = s.split(":", 1)
+        val = float(v_s.strip())
+        if not np.isfinite(val):
+            raise ControlVectorError(f"Non-finite glp.layer_scales value {s!r}")
+        out[int(k_s.strip())] = val
+    return out
+
+
+class ControlVector:
+    """Validated runtime control vector supporting GLP v1/v2/v3 and llama.cpp additive GGUF."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        layout: str,
+        mode: str,
+        spec_version: int,
+        rank: int,
+        hook_point: str,
+        alpha_default: float,
+        layers: dict[int, np.ndarray],
+        layer_alphas: dict[int, np.ndarray],
+        hidden_size: int,
+        content_sha256: str,
+        stream_mode: str = "mean",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self.name = name
+        self.layout = layout
+        self.mode = mode
+        self.spec_version = spec_version
+        self.rank = rank
+        self.hook_point = hook_point
+        self.alpha_default = alpha_default
+        self.layers = layers  # layer_idx -> float32 ndarray shape (rank, hidden_size)
+        self.layer_alphas = layer_alphas  # layer_idx -> float32 ndarray shape (rank,)
+        self.hidden_size = hidden_size
+        self.content_sha256 = content_sha256
+        self.stream_mode = stream_mode
+        self.metadata = metadata or {}
+        self._device_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    @property
+    def sorted_layers(self) -> list[int]:
+        return sorted(self.layers)
+
+    @classmethod
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        name: str | None = None,
+        expected_hidden_size: int | None = None,
+        num_layers: int | None = None,
+    ) -> ControlVector:
+        p = Path(path)
+        return cls.from_bytes(
+            p.read_bytes(),
+            name=name or p.stem,
+            source_label=str(p),
+            expected_hidden_size=expected_hidden_size,
+            num_layers=num_layers,
+        )
+
+    @classmethod
+    def from_bytes(
+        cls,
+        raw_bytes: bytes,
+        *,
+        name: str = "control_vector",
+        source_label: str = "<bytes>",
+        expected_hidden_size: int | None = None,
+        num_layers: int | None = None,
+    ) -> ControlVector:
+        meta, tensors = _read_gguf_v3_bytes(raw_bytes, source_label)
+        has_glp = any(k.startswith("glp.") for k in meta)
+        layout = "glp" if has_glp else "llama_cpp"
+
+        if has_glp:
+            raw_mode = meta.get("glp.mode")
+            if raw_mode is None:
+                mode = "add"
+            elif raw_mode in ("project", "add"):
+                mode = str(raw_mode)
+            else:
+                raise ControlVectorError(
+                    f"{source_label}: unrecognized glp.mode={raw_mode!r}; refusing to load."
+                )
+
+            spec_ver = _as_int(meta.get("glp.spec_version"), 1)
+            if spec_ver not in (1, 2, 3):
+                raise ControlVectorError(
+                    f"{source_label}: unsupported glp.spec_version={spec_ver!r}"
+                )
+
+            hook_point = str(meta.get("glp.hook_point") or "residual_stream_post_layer")
+            if hook_point not in _VALID_HOOK_POINTS:
+                raise ControlVectorError(f"{source_label}: unknown glp.hook_point={hook_point!r}")
+            if mode == "project" and hook_point not in _SUPPORTED_APPLY_HOOKS:
+                raise ControlVectorError(
+                    f"{source_label}: glp.hook_point={hook_point!r} is not supported by "
+                    "TransformerBlock post-layer apply."
+                )
+
+            rank = _as_int(meta.get("glp.rank"), 1)
+            if rank < 1:
+                raise ControlVectorError(f"{source_label}: invalid glp.rank={rank}")
+            if spec_ver == 1 and (
+                rank > 1 or "glp.dir_scales" in meta or "glp.layer_scales" in meta
+            ):
+                raise ControlVectorError(
+                    f"{source_label}: rank > 1 / alpha-scaling keys require glp.spec_version >= 2"
+                )
+            alpha_default = float(meta.get("glp.alpha_default", 1.0))
+            dir_scales = _parse_dir_scales(meta.get("glp.dir_scales"), rank)
+            layer_scales = _parse_layer_scales(meta.get("glp.layer_scales"))
+        else:
+            mode = "add"
+            spec_ver = 1
+            hook_point = "residual_stream_post_layer"
+            rank = 1
+            alpha_default = 1.0
+            dir_scales = [1.0]
+            layer_scales = {}
+
+        grouped: dict[int, dict[int, np.ndarray]] = {}
+        widths: set[int] = set()
+        raw_ordered: list[tuple[tuple[int, int], bytes]] = []
+
+        for tname, arr in tensors.items():
+            m = _DIRECTION_RE.fullmatch(tname)
+            if m is None:
+                if tname.startswith("direction."):
+                    raise ControlVectorError(f"{source_label}: malformed tensor name {tname!r}")
+                continue
+            layer_idx = int(m.group(1))
+            dir_idx = int(m.group(2)) if m.group(2) is not None else 0
+            if layer_idx < 1:
+                raise ControlVectorError(
+                    f"{source_label}: direction.0 is invalid; layer 0 cannot be steered."
+                )
+            if num_layers is not None and layer_idx >= num_layers:
+                raise ControlVectorError(
+                    f"{source_label}: direction.{layer_idx} exceeds model num_layers={num_layers}"
+                )
+            vec = np.asarray(arr, dtype=np.float32).reshape(-1)
+            if not np.isfinite(vec).all() or not np.any(vec):
+                raise ControlVectorError(f"{source_label}: {tname} must be finite and non-zero")
+            widths.add(int(vec.size))
+            grouped.setdefault(layer_idx, {})[dir_idx] = vec
+            raw_ordered.append(((layer_idx, dir_idx), np.ascontiguousarray(vec, dtype="<f4").tobytes()))
+
+        if not grouped:
+            raise ControlVectorError(f"{source_label}: no direction.<N> tensors found")
+        if len(widths) != 1:
+            raise ControlVectorError(f"{source_label}: non-uniform tensor widths {sorted(widths)}")
+        hidden_size = next(iter(widths))
+        if expected_hidden_size is not None and hidden_size != expected_hidden_size:
+            raise ControlVectorError(
+                f"{source_label}: hidden_size={hidden_size} != model hidden_size={expected_hidden_size}"
+            )
+
+        # Verify contiguous 0..k-1 and uniform rank across all layers
+        for layer_idx, dmap in sorted(grouped.items()):
+            js = sorted(dmap)
+            if js != list(range(len(js))):
+                raise ControlVectorError(
+                    f"{source_label}: layer {layer_idx} indices {js} are not contiguous 0..k-1"
+                )
+            if len(js) != rank:
+                raise ControlVectorError(
+                    f"{source_label}: layer {layer_idx} has {len(js)} directions != rank {rank}"
+                )
+
+        # Verify glp.layer_ids_zero_based cross-check
+        declared_ids = meta.get("glp.layer_ids_zero_based")
+        if declared_ids:
+            want = [int(x.strip()) for x in str(declared_ids).split(",") if x.strip()]
+            if want != sorted(grouped):
+                raise ControlVectorError(
+                    f"{source_label}: glp.layer_ids_zero_based does not match tensor layer indices"
+                )
+
+        # Verify glp.content_sha256 before any normalization
+        h = hashlib.sha256()
+        for _, raw in sorted(raw_ordered, key=lambda item: item[0]):
+            h.update(raw)
+        computed_sha = h.hexdigest()
+        declared_sha = meta.get("glp.content_sha256")
+        if declared_sha is not None and str(declared_sha) != computed_sha:
+            raise ControlVectorError(
+                f"{source_label}: glp.content_sha256 mismatch "
+                f"(declared {str(declared_sha)[:16]} != computed {computed_sha[:16]})"
+            )
+
+        # Verify rank > 1 orthonormality and normalize unit directions for project mode
+        layers_out: dict[int, np.ndarray] = {}
+        layer_alphas: dict[int, np.ndarray] = {}
+        for layer_idx, dmap in sorted(grouped.items()):
+            rows = [dmap[j].astype(np.float64) for j in range(rank)]
+            if mode == "project":
+                if rank > 1:
+                    if meta.get("glp.orthonormal") is not True:
+                        raise ControlVectorError(
+                            f"{source_label}: glp.rank={rank} requires glp.orthonormal=true"
+                        )
+                    for a, b in itertools.combinations(range(rank), 2):
+                        na = float(np.linalg.norm(rows[a]))
+                        nb = float(np.linalg.norm(rows[b]))
+                        cos = abs(float(np.dot(rows[a], rows[b])) / max(na * nb, 1e-12))
+                        if cos > 1e-3:
+                            raise ControlVectorError(
+                                f"{source_label}: layer {layer_idx} basis not orthonormal (|cos|={cos:.2e})"
+                            )
+                unit_rows = [(r / max(float(np.linalg.norm(r)), 1e-12)).astype(np.float32) for r in rows]
+                layers_out[layer_idx] = np.ascontiguousarray(np.stack(unit_rows, axis=0), dtype=np.float32)
+            else:
+                layers_out[layer_idx] = np.ascontiguousarray(
+                    np.stack([r.astype(np.float32) for r in rows], axis=0), dtype=np.float32
+                )
+
+            l_scale = layer_scales.get(layer_idx, 1.0)
+            eff = np.asarray([alpha_default * dir_scales[j] * l_scale for j in range(rank)], dtype=np.float32)
+            layer_alphas[layer_idx] = eff
+
+        raw_stream = str(
+            meta.get("controlvector.env.stream_convention")
+            or meta.get("cvec.env.stream_convention")
+            or "mean"
+        )
+        stream_mode = raw_stream if raw_stream in ("mean", "per_stream", "single") else "mean"
+
+        return cls(
+            name=name,
+            layout=layout,
+            mode=mode,
+            spec_version=spec_ver,
+            rank=rank,
+            hook_point=hook_point,
+            alpha_default=alpha_default,
+            layers=layers_out,
+            layer_alphas=layer_alphas,
+            hidden_size=hidden_size,
+            content_sha256=computed_sha,
+            stream_mode=stream_mode,
+            metadata=meta,
+        )
+
+    def check_environment_warnings(
+        self,
+        *,
+        quant_sha256: str | None = None,
+        kv_cache_quant: str | None = None,
+    ) -> list[str]:
+        """Return non-fatal warnings when loaded onto an untested quant or KV cache setting."""
+        warnings: list[str] = []
+        meta = self.metadata
+        derived_at = meta.get("glp.derived_at")
+        if derived_at and derived_at != self.hook_point:
+            warnings.append(
+                f"Transferred vector: glp.derived_at={derived_at!r} != hook_point={self.hook_point!r}"
+            )
+        file_q = meta.get("controlvector.env.quant_sha256") or meta.get("cvec.env.quant_sha256")
+        file_qspec = meta.get("controlvector.env.quant_spec") or meta.get("cvec.env.quant_spec")
+        if quant_sha256 and file_q and str(file_q) != quant_sha256:
+            warnings.append(
+                f"Quantization mismatch: vector provenance quant_sha256={str(file_q)[:12]} "
+                f"({file_qspec or 'unknown'}), active model={quant_sha256[:12]}."
+            )
+        file_kv = meta.get("controlvector.env.kv_cache_quant") or meta.get("cvec.env.kv_cache_quant")
+        if kv_cache_quant and file_kv and str(file_kv) != kv_cache_quant:
+            warnings.append(
+                f"KV cache quant mismatch: vector provenance kv_cache_quant={file_kv!r}, "
+                f"active server={kv_cache_quant!r}."
+            )
+        return warnings
+
+    def to_info_dict(self, provenance_warnings: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "layout": self.layout,
+            "mode": self.mode,
+            "spec_version": self.spec_version,
+            "rank": self.rank,
+            "hook_point": self.hook_point,
+            "alpha_default": self.alpha_default,
+            "layers": self.sorted_layers,
+            "content_sha256": self.content_sha256,
+            "provenance_warnings": list(provenance_warnings or []),
+        }
+
+    def _get_device_tensors(self, layer_idx: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (layer_idx, device)
+        cached = self._device_cache.get(key)
+        if cached is not None:
+            return cached
+        dirs = torch.from_numpy(self.layers[layer_idx]).to(device=device, dtype=torch.float32)
+        alphas = torch.from_numpy(self.layer_alphas[layer_idx]).to(device=device, dtype=torch.float32)
+        self._device_cache[key] = (dirs, alphas)
+        return dirs, alphas
+
+    def apply_layer_(self, x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        """Apply this control vector in-place to residual tensor `x` in float32."""
+        if layer_idx not in self.layers:
+            return x
+        dirs, alphas = self._get_device_tensors(layer_idx, x.device)
+        orig_dtype = x.dtype
+        h = x.float()
+
+        if self.mode == "project":
+            if h.ndim == 4 and self.stream_mode != "per_stream":
+                # Canonical hyper-connection reduction: project mean over copies, broadcast to all
+                h_mean = h.mean(dim=2)
+                coeffs = torch.matmul(h_mean, dirs.T)  # (bsz, seq, rank)
+                delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
+                h = h - delta.unsqueeze(2)
+            else:
+                coeffs = torch.matmul(h, dirs.T)  # (..., rank)
+                delta = torch.matmul(coeffs * alphas, dirs)
+                h = h - delta
+        else:
+            offset = (alphas[:, None] * dirs).sum(dim=0)
+            h = h + offset
+
+        if orig_dtype == torch.float32:
+            x.copy_(h)
+        else:
+            x.copy_(h.to(orig_dtype))
+        return x
+
+
+def has_active_control_vector(control_vectors: list[ControlVector | None] | None, layer_idx: int | None) -> bool:
+    """Fast check whether any sequence in the current batch steers `layer_idx`."""
+    if not control_vectors or layer_idx is None:
+        return False
+    for cv in control_vectors:
+        if cv is not None and layer_idx in cv.layers:
+            return True
+    return False
+
+
+def apply_control_vectors_(
+    x: torch.Tensor,
+    layer_idx: int | None,
+    control_vectors: list[ControlVector | None] | None,
+) -> torch.Tensor:
+    """Apply per-sequence control vectors to residual tensor `x` across a batch."""
+    if not control_vectors or layer_idx is None:
+        return x
+    first = control_vectors[0]
+    if len(control_vectors) == 1 or all(cv is first for cv in control_vectors):
+        if first is not None and layer_idx in first.layers:
+            first.apply_layer_(x, layer_idx)
+        return x
+
+    bsz = x.shape[0]
+    for b in range(min(bsz, len(control_vectors))):
+        cv = control_vectors[b]
+        if cv is not None and layer_idx in cv.layers:
+            cv.apply_layer_(x[b : b + 1], layer_idx)
+    return x

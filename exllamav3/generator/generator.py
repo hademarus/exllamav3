@@ -1909,6 +1909,12 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        if any(getattr(job, "control_vector", None) is not None for job in batch_jobs):
+            params["control_vectors"] = [
+                getattr(job, "control_vector", None)
+                for job in batch_jobs
+                for _ in job.sequences
+            ]
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,

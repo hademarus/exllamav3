@@ -72,6 +72,7 @@ class Job:
         max_rq_tokens: int | None = None,
         stop_on_loop: bool | dict | tuple = False,
         cache_salt: str | None = None,
+        control_vector: object | None = None,
         rq_state: dict | None = None,
         **kwargs
     ):
@@ -172,8 +173,13 @@ class Job:
         self.pagetable = None
         self.serial_number = None
         self.identifier = identifier
+        self.control_vector = control_vector
         self.cache_salt = cache_salt
-        self.salt_hash = cache_salt_hash(cache_salt)
+        effective_salt = cache_salt
+        if control_vector is not None:
+            cv_sha = getattr(control_vector, "content_sha256", None) or str(id(control_vector))
+            effective_salt = f"{cache_salt or ''}|cvec:{cv_sha}"
+        self.salt_hash = cache_salt_hash(effective_salt)
 
         self.max_skips = max_skips
         self.skips = 0
@@ -1296,6 +1302,7 @@ class Job:
             max_rq_tokens = self.orig_max_rq_tokens,
             stop_on_loop = self.stop_on_loop,
             cache_salt = self.cache_salt,
+            control_vector = self.control_vector,
             rq_state = rq_state,
         )
 
@@ -1639,6 +1646,8 @@ class Job:
                     "inv_freq": self.alt_rope_freqs,
                     "mm_span_prefix": mm_span_prefix,
                 }
+                if self.control_vector is not None:
+                    params["control_vectors"] = [self.control_vector]
                 gen = self.generator
                 if gen.prev_ids:
                     params["prev_ids"] = prev_ids([seq], [prefill_start], gen.prev_ids)
