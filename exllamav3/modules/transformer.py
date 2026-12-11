@@ -166,6 +166,16 @@ class TransformerBlock(Module):
             and has_active_control_vector(cvecs, self.layer_idx)
         )
 
+        # Opt-in hidden-state capture for trunk decoder blocks
+        capture_ctx = params.get("capture_ctx")
+        active_capture = (
+            capture_ctx is not None
+            and "mtp" not in self.key.lower()
+            and not params.get("is_draft")
+            and instance == 0
+            and capture_ctx.should_capture(self.layer_idx)
+        )
+
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
         y_resid_ar = None  # pending attn all_reduce contribution when fused with mlp_norm
         backend = params.get("backend")
@@ -243,7 +253,7 @@ class TransformerBlock(Module):
                         backend.all_reduce(ar_t, ar_c)
             else:
                 y = self.attn.forward(y, params)
-            if params.get("prefill") and not export_state:
+            if params.get("prefill") and not export_state and not active_capture:
                 return x
             if y_resid_ar is None:
                 if self.attn_resid_scalar is not None:
@@ -285,7 +295,7 @@ class TransformerBlock(Module):
                 not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
                 getattr(self.mlp, "routed_post_norm", None) is None and
                 getattr(self.mlp, "shared_experts_post_norm", None) is None and
-                params.get("resid_defer") and not export_state and not active_cvec and self.layer_scalar_f is None and
+                params.get("resid_defer") and not export_state and not active_cvec and not active_capture and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             )
             deferred_mlp = None
@@ -314,7 +324,7 @@ class TransformerBlock(Module):
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (
-                params.get("resid_defer") and not export_state and not active_cvec and self.layer_scalar_f is None and
+                params.get("resid_defer") and not export_state and not active_cvec and not active_capture and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             ):
                 params["resid_pending"] = y
@@ -363,6 +373,10 @@ class TransformerBlock(Module):
         if active_cvec:
             hc_flush(params)
             apply_control_vectors_(x, self.layer_idx, cvecs)
+
+        if active_capture:
+            hc_flush(params)
+            capture_ctx.record(self.layer_idx, "residual_stream_post_layer", x)
 
         return to2(x, out_dtype, self.out_dtype)
 

@@ -79,3 +79,4 @@ from .cache import Cache, CacheLayer_fp16, CacheLayer_quant
 from .generator import Generator, Job, AsyncGenerator, AsyncJob, Filter, FormatronFilter, LLGuidanceFilter
 from .generator.sampler import *
 from .control_vector import ControlVector, ControlVectorError
+from .diagnostics import CaptureContext, capture_hidden_states, sim_kvq_from_cache, teacher_forced_logprobs
