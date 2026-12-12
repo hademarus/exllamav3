@@ -187,6 +187,7 @@ def teacher_forced_logprobs(
     sim_kvq: tuple[int, int, float] | None = None,
     add_bos: bool = False,
     max_seq_len: int | None = None,
+    target_token_ids: list[list[int]] | None = None,
 ) -> dict[str, Any]:
     """Compute exact teacher-forced top-k next-token log-probabilities.
 
@@ -251,10 +252,27 @@ def teacher_forced_logprobs(
     logits = logits[0, logit_offset : logit_offset + num_scored, :unpadded_vocab].float()
     log_probs = F.log_softmax(logits, dim=-1)
 
-    k_eff = min(k_val, int(log_probs.shape[-1]))
-    top_vals, top_idxs = torch.topk(log_probs, k=k_eff, dim=-1)
-    top_vals_cpu = top_vals.detach().cpu().tolist()
-    top_idxs_cpu = top_idxs.detach().cpu().tolist()
+    vocab_size = int(log_probs.shape[-1])
+    k_eff = min(k_val, vocab_size)
+    if target_token_ids:
+        top_idxs_cpu = []
+        top_vals_cpu = []
+        for i in range(num_scored):
+            req = target_token_ids[i] if i < len(target_token_ids) else target_token_ids[-1]
+            valid_ids = [int(t) for t in dict.fromkeys(req) if 0 <= int(t) < vocab_size]
+            if valid_ids:
+                idx_t = torch.tensor(valid_ids, dtype=torch.long, device=log_probs.device)
+                vals_t = log_probs[i, idx_t].detach().cpu().tolist()
+                top_idxs_cpu.append(valid_ids)
+                top_vals_cpu.append([float(v) for v in vals_t])
+            else:
+                tv, ti = torch.topk(log_probs[i], k=k_eff, dim=-1)
+                top_idxs_cpu.append([int(x) for x in ti.detach().cpu().tolist()])
+                top_vals_cpu.append([float(x) for x in tv.detach().cpu().tolist()])
+    else:
+        top_vals, top_idxs = torch.topk(log_probs, k=k_eff, dim=-1)
+        top_vals_cpu = top_vals.detach().cpu().tolist()
+        top_idxs_cpu = top_idxs.detach().cpu().tolist()
 
     positions: list[dict[str, Any]] = []
     nll_sum = 0.0
