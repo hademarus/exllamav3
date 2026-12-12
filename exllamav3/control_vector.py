@@ -275,7 +275,7 @@ class ControlVector:
                 )
 
             spec_ver = _as_int(meta.get("glp.spec_version"), 1)
-            if spec_ver not in (1, 2, 3):
+            if spec_ver not in (1, 2, 3, 4):
                 raise ControlVectorError(
                     f"{source_label}: unsupported glp.spec_version={spec_ver!r}"
                 )
@@ -416,45 +416,110 @@ class ControlVector:
             eff = np.asarray([alpha_default * dir_scales[j] * l_scale for j in range(rank)], dtype=np.float32)
             layer_alphas[layer_idx] = eff
 
-        raw_stream = str(
-            meta.get("controlvector.env.stream_convention")
-            or meta.get("cvec.env.stream_convention")
-            or "mean"
-        )
+        # Conformance item 12: glp.stream_convention (with legacy fallback)
+        valid_streams = ("single", "mean", "per_stream", "concat")
+        has_native_stream = "glp.stream_convention" in meta
+        if has_native_stream:
+            if spec_ver < 4:
+                raise ControlVectorError(
+                    f"{source_label}: glp.stream_convention requires glp.spec_version >= 4"
+                )
+            raw_stream = str(meta["glp.stream_convention"]).strip().lower()
+            if raw_stream not in valid_streams:
+                raise ControlVectorError(
+                    f"{source_label}: unsupported glp.stream_convention={meta['glp.stream_convention']!r}"
+                )
+            stream_mode = raw_stream
+        else:
+            raw_stream = str(
+                meta.get("controlvector.env.stream_convention")
+                or meta.get("cvec.env.stream_convention")
+                or "mean"
+            ).strip().lower()
+            if (
+                expected_hidden_size is not None
+                and expected_num_streams > 1
+                and hidden_size == expected_hidden_size * expected_num_streams
+            ):
+                stream_mode = "concat"
+            else:
+                stream_mode = raw_stream if raw_stream in valid_streams else "mean"
+
         if (
             expected_hidden_size is not None
             and expected_num_streams > 1
             and hidden_size == expected_hidden_size * expected_num_streams
+            and stream_mode != "concat"
         ):
-            stream_mode = "concat"
-        else:
-            stream_mode = (
-                raw_stream if raw_stream in ("mean", "per_stream", "single", "concat") else "mean"
+            raise ControlVectorError(
+                f"{source_label}: direction width {hidden_size} equals S*H "
+                f"but glp.stream_convention={stream_mode!r} (expected 'concat')"
             )
 
-        raw_clamp = str(meta.get("controlvector.projection_clamp") or "none").strip().lower()
+        # Conformance item 11: glp.clamp (with legacy controlvector.projection_clamp fallback)
+        has_native_clamp = "glp.clamp" in meta
+        if has_native_clamp and spec_ver < 4:
+            raise ControlVectorError(
+                f"{source_label}: glp.clamp requires glp.spec_version >= 4"
+            )
+        raw_clamp_val = (
+            meta.get("glp.clamp")
+            if has_native_clamp
+            else meta.get("controlvector.projection_clamp")
+        )
+        raw_clamp = "none" if raw_clamp_val is None else str(raw_clamp_val).strip().lower()
         if raw_clamp not in ("none", "relu"):
             raise ControlVectorError(
-                f"{source_label}: unsupported controlvector.projection_clamp={raw_clamp!r}"
+                f"{source_label}: unsupported glp.clamp={raw_clamp_val!r}"
             )
         if raw_clamp != "none" and mode != "project":
             raise ControlVectorError(
-                f"{source_label}: projection_clamp={raw_clamp!r} requires mode='project'"
+                f"{source_label}: glp.clamp={raw_clamp!r} requires mode='project'"
             )
-        projection_tau = float(meta.get("controlvector.projection_tau", 0.0))
+
+        # Conformance item 13: glp.orientation_margin (fail if present and <= 0)
+        raw_margins = meta.get("glp.orientation_margin")
+        if raw_margins is not None and str(raw_margins).strip():
+            for tok in str(raw_margins).split(","):
+                s = tok.strip()
+                if not s:
+                    continue
+                if ":" not in s:
+                    raise ControlVectorError(
+                        f"{source_label}: malformed glp.orientation_margin entry {s!r}"
+                    )
+                k_s, v_s = s.split(":", 1)
+                m_val = float(v_s.strip())
+                if not np.isfinite(m_val) or m_val <= 0.0:
+                    raise ControlVectorError(
+                        f"{source_label}: non-positive glp.orientation_margin[{k_s}]={m_val!r}"
+                    )
+
+        # Experimental tau keys (`glp.clamp_tau`/`glp.layer_taus`, plus legacy fallback)
+        raw_tau_val = (
+            meta.get("glp.clamp_tau")
+            if "glp.clamp_tau" in meta
+            else meta.get("controlvector.projection_tau", 0.0)
+        )
+        projection_tau = float(raw_tau_val)
         if not np.isfinite(projection_tau) or projection_tau < 0.0:
             raise ControlVectorError(
-                f"{source_label}: invalid controlvector.projection_tau={projection_tau!r} (must be finite >= 0)"
+                f"{source_label}: invalid glp.clamp_tau={projection_tau!r} (must be finite >= 0)"
             )
-        layer_taus = _parse_layer_scales(meta.get("controlvector.layer_taus"))
+        raw_ltaus = (
+            meta.get("glp.layer_taus")
+            if "glp.layer_taus" in meta
+            else meta.get("controlvector.layer_taus")
+        )
+        layer_taus = _parse_layer_scales(raw_ltaus)
         for l_idx, l_tau in layer_taus.items():
             if l_idx not in layers_out:
                 raise ControlVectorError(
-                    f"{source_label}: controlvector.layer_taus layer {l_idx} not in tensor layers"
+                    f"{source_label}: glp.layer_taus layer {l_idx} not in tensor layers"
                 )
             if l_tau < 0.0:
                 raise ControlVectorError(
-                    f"{source_label}: negative controlvector.layer_taus[{l_idx}]={l_tau!r}"
+                    f"{source_label}: negative glp.layer_taus[{l_idx}]={l_tau!r}"
                 )
 
         return cls(
@@ -502,6 +567,10 @@ class ControlVector:
             warnings.append(
                 f"KV cache quant mismatch: vector provenance kv_cache_quant={file_kv!r}, "
                 f"active server={kv_cache_quant!r}."
+            )
+        if self.projection_clamp == "relu" and not meta.get("glp.orientation_margin"):
+            warnings.append(
+                "glp.clamp='relu' without glp.orientation_margin: row orientation is unattested."
             )
         return warnings
 
