@@ -243,6 +243,12 @@ def teacher_forced_logprobs(
         params["sim_kvq"] = sim_kvq
     if control_vector is not None:
         params["control_vectors"] = [control_vector]
+        if (
+            getattr(control_vector, "apply_scope", "all") == "decode_only"
+            and continuation is not None
+            and prompt_ids.shape[1] > 1
+        ):
+            params["control_vector_from_pos"] = int(prompt_ids.shape[1]) - 1
     n_prev = int(model.caps.get("prev_ids", 0))
     if n_prev:
         params["prev_ids"] = torch.full((1, n_prev), -1, dtype=torch.long)
