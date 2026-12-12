@@ -38,8 +38,10 @@ class CaptureContext:
                 raise ValueError(
                     f"Unsupported capture site {s!r}; supported: {list(SUPPORTED_CAPTURE_SITES)}"
                 )
-        if stream_mode not in ("mean", "per_stream"):
-            raise ValueError(f"Unsupported stream_mode {stream_mode!r}; expected 'mean' or 'per_stream'")
+        if stream_mode not in ("mean", "per_stream", "concat"):
+            raise ValueError(
+                f"Unsupported stream_mode {stream_mode!r}; expected 'mean', 'per_stream', or 'concat'"
+            )
         self.position = position
         self.stream_mode = stream_mode
         self.results: dict[tuple[int, str], np.ndarray] = {}
@@ -67,8 +69,11 @@ class CaptureContext:
             pos = seq_len - 1
 
         row = x[0, pos].float()
-        if row.ndim == 2 and self.stream_mode == "mean":
-            row = row.mean(dim=0)
+        if row.ndim == 2:
+            if self.stream_mode == "mean":
+                row = row.mean(dim=0)
+            elif self.stream_mode == "concat":
+                row = row.reshape(-1)
         self.results[(layer_idx, site)] = row.detach().cpu().contiguous().numpy()
 
 
