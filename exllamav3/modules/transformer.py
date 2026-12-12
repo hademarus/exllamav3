@@ -362,7 +362,12 @@ class TransformerBlock(Module):
 
         if active_cvec:
             hc_flush(params)
-            apply_control_vectors_(x, self.layer_idx, cvecs)
+            apply_control_vectors_(
+                x,
+                self.layer_idx,
+                cvecs,
+                steer_from_pos=int(params.get("control_vector_from_pos", 0)),
+            )
 
         return to2(x, out_dtype, self.out_dtype)
 
