@@ -170,6 +170,9 @@ class ControlVector:
         hidden_size: int,
         content_sha256: str,
         stream_mode: str = "mean",
+        projection_clamp: str = "none",
+        projection_tau: float = 0.0,
+        layer_taus: dict[int, float] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
@@ -184,6 +187,9 @@ class ControlVector:
         self.hidden_size = hidden_size
         self.content_sha256 = content_sha256
         self.stream_mode = stream_mode
+        self.projection_clamp = projection_clamp
+        self.projection_tau = projection_tau
+        self.layer_taus = layer_taus or {}
         self.metadata = metadata or {}
         self._device_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -198,6 +204,7 @@ class ControlVector:
         *,
         name: str | None = None,
         expected_hidden_size: int | None = None,
+        expected_num_streams: int = 1,
         num_layers: int | None = None,
     ) -> ControlVector:
         p = Path(path)
@@ -206,6 +213,7 @@ class ControlVector:
             name=name or p.stem,
             source_label=str(p),
             expected_hidden_size=expected_hidden_size,
+            expected_num_streams=expected_num_streams,
             num_layers=num_layers,
         )
 
@@ -217,6 +225,7 @@ class ControlVector:
         name: str = "control_vector",
         source_label: str = "<bytes>",
         expected_hidden_size: int | None = None,
+        expected_num_streams: int = 1,
         num_layers: int | None = None,
     ) -> ControlVector:
         meta, tensors = _read_gguf_v3_bytes(raw_bytes, source_label)
@@ -302,10 +311,16 @@ class ControlVector:
         if len(widths) != 1:
             raise ControlVectorError(f"{source_label}: non-uniform tensor widths {sorted(widths)}")
         hidden_size = next(iter(widths))
-        if expected_hidden_size is not None and hidden_size != expected_hidden_size:
-            raise ControlVectorError(
-                f"{source_label}: hidden_size={hidden_size} != model hidden_size={expected_hidden_size}"
-            )
+        if expected_hidden_size is not None:
+            valid_widths = {expected_hidden_size}
+            if expected_num_streams > 1:
+                valid_widths.add(expected_hidden_size * expected_num_streams)
+            if hidden_size not in valid_widths:
+                raise ControlVectorError(
+                    f"{source_label}: hidden_size={hidden_size} not in expected "
+                    f"{sorted(valid_widths)} (model hidden={expected_hidden_size}, "
+                    f"streams={expected_num_streams})"
+                )
 
         # Verify contiguous 0..k-1 and uniform rank across all layers
         for layer_idx, dmap in sorted(grouped.items()):
@@ -375,7 +390,28 @@ class ControlVector:
             or meta.get("cvec.env.stream_convention")
             or "mean"
         )
-        stream_mode = raw_stream if raw_stream in ("mean", "per_stream", "single") else "mean"
+        if (
+            expected_hidden_size is not None
+            and expected_num_streams > 1
+            and hidden_size == expected_hidden_size * expected_num_streams
+        ):
+            stream_mode = "concat"
+        else:
+            stream_mode = (
+                raw_stream if raw_stream in ("mean", "per_stream", "single", "concat") else "mean"
+            )
+
+        raw_clamp = str(meta.get("controlvector.projection_clamp") or "none").strip().lower()
+        if raw_clamp not in ("none", "relu"):
+            raise ControlVectorError(
+                f"{source_label}: unsupported controlvector.projection_clamp={raw_clamp!r}"
+            )
+        projection_tau = float(meta.get("controlvector.projection_tau", 0.0))
+        if not np.isfinite(projection_tau):
+            raise ControlVectorError(
+                f"{source_label}: non-finite controlvector.projection_tau={projection_tau!r}"
+            )
+        layer_taus = _parse_layer_scales(meta.get("controlvector.layer_taus"))
 
         return cls(
             name=name,
@@ -390,6 +426,9 @@ class ControlVector:
             hidden_size=hidden_size,
             content_sha256=computed_sha,
             stream_mode=stream_mode,
+            projection_clamp=raw_clamp,
+            projection_tau=projection_tau,
+            layer_taus=layer_taus,
             metadata=meta,
         )
 
@@ -431,6 +470,9 @@ class ControlVector:
             "rank": self.rank,
             "hook_point": self.hook_point,
             "alpha_default": self.alpha_default,
+            "hidden_size": self.hidden_size,
+            "stream_mode": self.stream_mode,
+            "projection_clamp": self.projection_clamp,
             "layers": self.sorted_layers,
             "content_sha256": self.content_sha256,
             "provenance_warnings": list(provenance_warnings or []),
@@ -454,20 +496,37 @@ class ControlVector:
         orig_dtype = x.dtype
         h = x.float()
 
+        tau = self.layer_taus.get(layer_idx, self.projection_tau)
+
         if self.mode == "project":
-            if h.ndim == 4 and self.stream_mode != "per_stream":
+            if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
+                # Stream-major concatenated multi-stream residual space (bsz, seq, S*H)
+                h_flat = h.reshape(h.shape[0], h.shape[1], -1)
+                coeffs = torch.matmul(h_flat, dirs.T)  # (bsz, seq, rank)
+                if self.projection_clamp == "relu":
+                    coeffs = torch.clamp(coeffs - tau, min=0.0)
+                delta = torch.matmul(coeffs * alphas, dirs)
+                h = (h_flat - delta).reshape_as(h)
+            elif h.ndim == 4 and self.stream_mode != "per_stream":
                 # Canonical hyper-connection reduction: project mean over copies, broadcast to all
                 h_mean = h.mean(dim=2)
                 coeffs = torch.matmul(h_mean, dirs.T)  # (bsz, seq, rank)
+                if self.projection_clamp == "relu":
+                    coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
                 h = h - delta.unsqueeze(2)
             else:
                 coeffs = torch.matmul(h, dirs.T)  # (..., rank)
+                if self.projection_clamp == "relu":
+                    coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)
                 h = h - delta
         else:
             offset = (alphas[:, None] * dirs).sum(dim=0)
-            h = h + offset
+            if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
+                h = (h.reshape(h.shape[0], h.shape[1], -1) + offset).reshape_as(h)
+            else:
+                h = h + offset
 
         if orig_dtype == torch.float32:
             x.copy_(h)
