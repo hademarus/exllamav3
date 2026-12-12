@@ -191,7 +191,38 @@ class ControlVector:
         self.projection_tau = projection_tau
         self.layer_taus = layer_taus or {}
         self.metadata = metadata or {}
+        self.runtime_digest = self._compute_runtime_digest()
         self._device_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _compute_runtime_digest(self) -> str:
+        """Canonical SHA-256 of full runtime operator (tensors + scales + clamp + tau + layout)."""
+        h = hashlib.sha256()
+        h.update(b"cvec-runtime-v1\0")
+        h.update(self.content_sha256.encode("utf-8"))
+        h.update(b"\0")
+        payload = {
+            "layout": self.layout,
+            "mode": self.mode,
+            "hook_point": self.hook_point,
+            "stream_mode": self.stream_mode,
+            "rank": self.rank,
+            "hidden_size": self.hidden_size,
+            "alpha_default": round(float(self.alpha_default), 8),
+            "projection_clamp": self.projection_clamp,
+            "projection_tau": round(float(self.projection_tau), 8),
+            "layers": self.sorted_layers,
+            "layer_alphas": {
+                str(L): [round(float(a), 8) for a in self.layer_alphas[L].tolist()]
+                for L in self.sorted_layers
+            },
+            "layer_taus": {
+                str(L): round(float(t), 8) for L, t in sorted(self.layer_taus.items())
+            },
+        }
+        import json as _json
+
+        h.update(_json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        return h.hexdigest()
 
     @property
     def sorted_layers(self) -> list[int]:
@@ -406,12 +437,25 @@ class ControlVector:
             raise ControlVectorError(
                 f"{source_label}: unsupported controlvector.projection_clamp={raw_clamp!r}"
             )
-        projection_tau = float(meta.get("controlvector.projection_tau", 0.0))
-        if not np.isfinite(projection_tau):
+        if raw_clamp != "none" and mode != "project":
             raise ControlVectorError(
-                f"{source_label}: non-finite controlvector.projection_tau={projection_tau!r}"
+                f"{source_label}: projection_clamp={raw_clamp!r} requires mode='project'"
+            )
+        projection_tau = float(meta.get("controlvector.projection_tau", 0.0))
+        if not np.isfinite(projection_tau) or projection_tau < 0.0:
+            raise ControlVectorError(
+                f"{source_label}: invalid controlvector.projection_tau={projection_tau!r} (must be finite >= 0)"
             )
         layer_taus = _parse_layer_scales(meta.get("controlvector.layer_taus"))
+        for l_idx, l_tau in layer_taus.items():
+            if l_idx not in layers_out:
+                raise ControlVectorError(
+                    f"{source_label}: controlvector.layer_taus layer {l_idx} not in tensor layers"
+                )
+            if l_tau < 0.0:
+                raise ControlVectorError(
+                    f"{source_label}: negative controlvector.layer_taus[{l_idx}]={l_tau!r}"
+                )
 
         return cls(
             name=name,
@@ -473,8 +517,10 @@ class ControlVector:
             "hidden_size": self.hidden_size,
             "stream_mode": self.stream_mode,
             "projection_clamp": self.projection_clamp,
+            "projection_tau": self.projection_tau,
             "layers": self.sorted_layers,
             "content_sha256": self.content_sha256,
+            "runtime_digest": self.runtime_digest,
             "provenance_warnings": list(provenance_warnings or []),
         }
 
