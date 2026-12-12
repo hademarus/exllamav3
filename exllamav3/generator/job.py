@@ -177,8 +177,12 @@ class Job:
         self.cache_salt = cache_salt
         effective_salt = cache_salt
         if control_vector is not None:
-            cv_sha = getattr(control_vector, "content_sha256", None) or str(id(control_vector))
-            effective_salt = f"{cache_salt or ''}|cvec:{cv_sha}"
+            cv_id = (
+                getattr(control_vector, "runtime_digest", None)
+                or getattr(control_vector, "content_sha256", None)
+                or str(id(control_vector))
+            )
+            effective_salt = f"{cache_salt or ''}|cvec:{cv_id}"
         self.salt_hash = cache_salt_hash(effective_salt)
 
         self.max_skips = max_skips
