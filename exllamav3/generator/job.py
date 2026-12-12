@@ -1650,7 +1650,10 @@ class Job:
                     "inv_freq": self.alt_rope_freqs,
                     "mm_span_prefix": mm_span_prefix,
                 }
-                if self.control_vector is not None:
+                if (
+                    self.control_vector is not None
+                    and getattr(self.control_vector, "apply_scope", "all") != "decode_only"
+                ):
                     params["control_vectors"] = [self.control_vector]
                 gen = self.generator
                 if gen.prev_ids:

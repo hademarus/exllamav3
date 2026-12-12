@@ -173,6 +173,8 @@ class ControlVector:
         projection_clamp: str = "none",
         projection_tau: float = 0.0,
         layer_taus: dict[int, float] | None = None,
+        apply_scope: str = "all",
+        preserve_norm: bool = False,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
@@ -190,6 +192,8 @@ class ControlVector:
         self.projection_clamp = projection_clamp
         self.projection_tau = projection_tau
         self.layer_taus = layer_taus or {}
+        self.apply_scope = apply_scope
+        self.preserve_norm = preserve_norm
         self.metadata = metadata or {}
         self.runtime_digest = self._compute_runtime_digest()
         self._device_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -210,6 +214,8 @@ class ControlVector:
             "alpha_default": round(float(self.alpha_default), 8),
             "projection_clamp": self.projection_clamp,
             "projection_tau": round(float(self.projection_tau), 8),
+            "apply_scope": self.apply_scope,
+            "preserve_norm": bool(self.preserve_norm),
             "layers": self.sorted_layers,
             "layer_alphas": {
                 str(L): [round(float(a), 8) for a in self.layer_alphas[L].tolist()]
@@ -522,6 +528,13 @@ class ControlVector:
                     f"{source_label}: negative glp.layer_taus[{l_idx}]={l_tau!r}"
                 )
 
+        raw_scope = str(meta.get("controlvector.apply_scope") or "all").strip().lower()
+        if raw_scope not in ("all", "decode_only"):
+            raise ControlVectorError(
+                f"{source_label}: unsupported controlvector.apply_scope={raw_scope!r}"
+            )
+        preserve_norm = bool(meta.get("controlvector.preserve_norm", False))
+
         return cls(
             name=name,
             layout=layout,
@@ -538,6 +551,8 @@ class ControlVector:
             projection_clamp=raw_clamp,
             projection_tau=projection_tau,
             layer_taus=layer_taus,
+            apply_scope=raw_scope,
+            preserve_norm=preserve_norm,
             metadata=meta,
         )
 
@@ -587,6 +602,8 @@ class ControlVector:
             "stream_mode": self.stream_mode,
             "projection_clamp": self.projection_clamp,
             "projection_tau": self.projection_tau,
+            "apply_scope": self.apply_scope,
+            "preserve_norm": self.preserve_norm,
             "layers": self.sorted_layers,
             "content_sha256": self.content_sha256,
             "runtime_digest": self.runtime_digest,
@@ -603,13 +620,25 @@ class ControlVector:
         self._device_cache[key] = (dirs, alphas)
         return dirs, alphas
 
-    def apply_layer_(self, x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+    def apply_layer_(
+        self,
+        x: torch.Tensor,
+        layer_idx: int,
+        steer_from_pos: int = 0,
+    ) -> torch.Tensor:
         """Apply this control vector in-place to residual tensor `x` in float32."""
         if layer_idx not in self.layers:
             return x
-        dirs, alphas = self._get_device_tensors(layer_idx, x.device)
-        orig_dtype = x.dtype
-        h = x.float()
+        if steer_from_pos > 0:
+            if steer_from_pos >= x.shape[1]:
+                return x
+            target = x[:, steer_from_pos:]
+        else:
+            target = x
+
+        dirs, alphas = self._get_device_tensors(layer_idx, target.device)
+        orig_dtype = target.dtype
+        h = target.float()
 
         tau = self.layer_taus.get(layer_idx, self.projection_tau)
 
@@ -621,7 +650,12 @@ class ControlVector:
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)
-                h = (h_flat - delta).reshape_as(h)
+                h_new_flat = h_flat - delta
+                if self.preserve_norm:
+                    orig_norm = torch.linalg.vector_norm(h_flat, dim=-1, keepdim=True)
+                    new_norm = torch.linalg.vector_norm(h_new_flat, dim=-1, keepdim=True).clamp_min(1e-8)
+                    h_new_flat = h_new_flat * (orig_norm / new_norm)
+                h = h_new_flat.reshape_as(h)
             elif h.ndim == 4 and self.stream_mode != "per_stream":
                 # Canonical hyper-connection reduction: project mean over copies, broadcast to all
                 h_mean = h.mean(dim=2)
@@ -629,13 +663,23 @@ class ControlVector:
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
-                h = h - delta.unsqueeze(2)
+                h_new = h - delta.unsqueeze(2)
+                if self.preserve_norm:
+                    orig_norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
+                    new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True).clamp_min(1e-8)
+                    h_new = h_new * (orig_norm / new_norm)
+                h = h_new
             else:
                 coeffs = torch.matmul(h, dirs.T)  # (..., rank)
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)
-                h = h - delta
+                h_new = h - delta
+                if self.preserve_norm:
+                    orig_norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
+                    new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True).clamp_min(1e-8)
+                    h_new = h_new * (orig_norm / new_norm)
+                h = h_new
         else:
             offset = (alphas[:, None] * dirs).sum(dim=0)
             if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
@@ -644,9 +688,9 @@ class ControlVector:
                 h = h + offset
 
         if orig_dtype == torch.float32:
-            x.copy_(h)
+            target.copy_(h)
         else:
-            x.copy_(h.to(orig_dtype))
+            target.copy_(h.to(orig_dtype))
         return x
 
 
@@ -664,6 +708,7 @@ def apply_control_vectors_(
     x: torch.Tensor,
     layer_idx: int | None,
     control_vectors: list[ControlVector | None] | None,
+    steer_from_pos: int = 0,
 ) -> torch.Tensor:
     """Apply per-sequence control vectors to residual tensor `x` across a batch."""
     if not control_vectors or layer_idx is None:
@@ -671,12 +716,12 @@ def apply_control_vectors_(
     first = control_vectors[0]
     if len(control_vectors) == 1 or all(cv is first for cv in control_vectors):
         if first is not None and layer_idx in first.layers:
-            first.apply_layer_(x, layer_idx)
+            first.apply_layer_(x, layer_idx, steer_from_pos=steer_from_pos)
         return x
 
     bsz = x.shape[0]
     for b in range(min(bsz, len(control_vectors))):
         cv = control_vectors[b]
         if cv is not None and layer_idx in cv.layers:
-            cv.apply_layer_(x[b : b + 1], layer_idx)
+            cv.apply_layer_(x[b : b + 1], layer_idx, steer_from_pos=steer_from_pos)
     return x
