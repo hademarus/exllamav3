@@ -189,12 +189,13 @@ class TransformerBlock(Module):
 
         # Opt-in hidden-state capture for trunk decoder blocks
         capture_ctx = params.get("capture_ctx")
+        has_layer_map = bool(getattr(self.config, "layer_map", None)) if self.config is not None else False
         active_capture = (
             capture_ctx is not None
             and "mtp" not in self.key.lower()
             and not params.get("is_draft")
-            and instance == 0
-            and capture_ctx.should_capture(self.layer_idx)
+            and (has_layer_map or instance == 0)
+            and capture_ctx.should_capture(eff_layer_idx)
         )
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
@@ -406,7 +407,9 @@ class TransformerBlock(Module):
 
         if active_capture:
             hc_flush(params)
-            capture_ctx.record(self.layer_idx, "residual_stream_post_layer", x)
+            is_attn_res_cap = tail_hc is not None and tail_hc.__class__.__name__ == "AttnResidual"
+            cap_x = x[:, :, 0] if (is_attn_res_cap and x.ndim == 4) else x
+            capture_ctx.record(eff_layer_idx, "residual_stream_post_layer", cap_x)
 
         return to2(x, out_dtype, self.out_dtype)
 
