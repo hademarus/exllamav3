@@ -101,6 +101,10 @@ def _encode_text_ids(
     add_bos: bool,
     encode_special_tokens: bool = True,
 ) -> torch.Tensor:
+    if add_bos:
+        bos_str = getattr(tokenizer, "bos_token", None)
+        if isinstance(bos_str, str) and bos_str and text.startswith(bos_str):
+            add_bos = False
     ids = tokenizer.encode(
         text,
         add_bos=add_bos,
