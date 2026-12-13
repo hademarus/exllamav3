@@ -54,70 +54,89 @@ def _read_gguf_v3_bytes(data: bytes, source_label: str) -> tuple[dict[str, Any],
     """Minimal dependency-free GGUF v3 reader for float32 1-D control-vector tensors."""
     if len(data) < 24 or data[:4] != b"GGUF":
         raise ControlVectorError(f"{source_label}: invalid magic header (expected GGUF)")
-    ver, n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
-    if ver != 3:
-        raise ControlVectorError(f"{source_label}: GGUF version {ver}, expected 3")
-    off = 24
+    try:
+        ver, n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
+        if ver != 3:
+            raise ControlVectorError(f"{source_label}: GGUF version {ver}, expected 3")
+        off = 24
 
-    def rd_string(pos: int) -> tuple[str, int]:
-        (n,) = struct.unpack_from("<Q", data, pos)
-        pos += 8
-        return data[pos : pos + n].decode("utf-8"), pos + n
+        def rd_string(pos: int) -> tuple[str, int]:
+            (n,) = struct.unpack_from("<Q", data, pos)
+            pos += 8
+            if pos + n > len(data):
+                raise ControlVectorError(f"{source_label}: truncated GGUF string")
+            return data[pos : pos + n].decode("utf-8"), pos + n
 
-    meta: dict[str, Any] = {}
-    for _ in range(n_kv):
-        key, off = rd_string(off)
-        (vtype,) = struct.unpack_from("<I", data, off)
-        off += 4
-        if vtype == 8:
-            val, off = rd_string(off)
-        elif vtype == 9:
-            etype, cnt = struct.unpack_from("<IQ", data, off)
-            off += 12
-            if etype == 8:
-                arr_s: list[str] = []
-                for _ in range(cnt):
-                    s, off = rd_string(off)
-                    arr_s.append(s)
-                val = arr_s
+        meta: dict[str, Any] = {}
+        for _ in range(n_kv):
+            key, off = rd_string(off)
+            (vtype,) = struct.unpack_from("<I", data, off)
+            off += 4
+            if vtype == 8:
+                val, off = rd_string(off)
+            elif vtype == 9:
+                etype, cnt = struct.unpack_from("<IQ", data, off)
+                off += 12
+                if etype == 8:
+                    arr_s: list[str] = []
+                    for _ in range(cnt):
+                        s, off = rd_string(off)
+                        arr_s.append(s)
+                    val = arr_s
+                else:
+                    if etype not in _GGUF_SCALAR_FMT:
+                        raise ControlVectorError(
+                            f"{source_label}: unsupported GGUF array element type={etype}"
+                        )
+                    val = struct.unpack_from(f"<{cnt}{_GGUF_SCALAR_FMT[etype][1]}", data, off)
+                    off += _GGUF_SCALAR_SIZE[etype] * cnt
+            elif vtype == 7:
+                (bval,) = struct.unpack_from("<B", data, off)
+                off += 1
+                val = bool(bval)
             else:
-                val = struct.unpack_from(f"<{cnt}{_GGUF_SCALAR_FMT[etype][1]}", data, off)
-                off += _GGUF_SCALAR_SIZE[etype] * cnt
-        elif vtype == 7:
-            (bval,) = struct.unpack_from("<B", data, off)
-            off += 1
-            val = bool(bval)
-        else:
-            (val,) = struct.unpack_from(_GGUF_SCALAR_FMT[vtype], data, off)
-            off += _GGUF_SCALAR_SIZE[vtype]
-        meta[key] = val
+                if vtype not in _GGUF_SCALAR_FMT:
+                    raise ControlVectorError(
+                        f"{source_label}: unsupported GGUF scalar type={vtype}"
+                    )
+                (val,) = struct.unpack_from(_GGUF_SCALAR_FMT[vtype], data, off)
+                off += _GGUF_SCALAR_SIZE[vtype]
+            meta[key] = val
 
-    infos: list[tuple[str, tuple[int, ...], int, int]] = []
-    for _ in range(n_tensors):
-        name, off = rd_string(off)
-        (nd,) = struct.unpack_from("<I", data, off)
-        off += 4
-        dims = struct.unpack_from(f"<{nd}Q", data, off)
-        off += 8 * nd
-        (ttype,) = struct.unpack_from("<I", data, off)
-        off += 4
-        (toff,) = struct.unpack_from("<Q", data, off)
-        off += 8
-        infos.append((name, dims, ttype, toff))
+        infos: list[tuple[str, tuple[int, ...], int, int]] = []
+        for _ in range(n_tensors):
+            name, off = rd_string(off)
+            (nd,) = struct.unpack_from("<I", data, off)
+            off += 4
+            dims = struct.unpack_from(f"<{nd}Q", data, off)
+            off += 8 * nd
+            (ttype,) = struct.unpack_from("<I", data, off)
+            off += 4
+            (toff,) = struct.unpack_from("<Q", data, off)
+            off += 8
+            infos.append((name, dims, ttype, toff))
 
-    align = int(meta.get("general.alignment", 32))
-    base = (off + align - 1) // align * align
-    tensors: dict[str, np.ndarray] = {}
-    for name, dims, ttype, toff in infos:
-        if ttype != 0:
-            raise ControlVectorError(f"{source_label}: tensor {name!r} is not F32 (type={ttype})")
-        numel = 1
-        for d in dims:
-            numel *= d
-        tensors[name] = np.frombuffer(
-            data, dtype="<f4", count=numel, offset=base + toff
-        ).copy()
-    return meta, tensors
+        align = max(1, int(meta.get("general.alignment", 32)))
+        base = (off + align - 1) // align * align
+        tensors: dict[str, np.ndarray] = {}
+        for name, dims, ttype, toff in infos:
+            if ttype != 0:
+                raise ControlVectorError(f"{source_label}: tensor {name!r} is not F32 (type={ttype})")
+            numel = 1
+            for d in dims:
+                numel *= d
+            byte_start = base + toff
+            byte_end = byte_start + numel * 4
+            if byte_start < 0 or byte_end > len(data):
+                raise ControlVectorError(f"{source_label}: tensor {name!r} out of bounds")
+            tensors[name] = np.frombuffer(
+                data, dtype="<f4", count=numel, offset=byte_start
+            ).copy()
+        return meta, tensors
+    except ControlVectorError:
+        raise
+    except (struct.error, UnicodeDecodeError, KeyError, IndexError, ValueError) as exc:
+        raise ControlVectorError(f"{source_label}: malformed GGUF v3 payload ({exc})") from exc
 
 
 def _as_int(val: Any, default: int) -> int:
@@ -284,6 +303,12 @@ class ControlVector:
         h.update(_json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         return h.hexdigest()
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Exclude per-device CUDA tensor cache when pickling across TP workers."""
+        state = self.__dict__.copy()
+        state["_device_cache"] = {}
+        return state
+
     @property
     def sorted_layers(self) -> list[int]:
         return sorted(self.layers)
@@ -325,13 +350,11 @@ class ControlVector:
 
         if has_glp:
             raw_mode = meta.get("glp.mode")
-            if raw_mode is None:
-                mode = "add"
-            elif raw_mode in ("project", "add"):
+            if raw_mode in ("project", "add"):
                 mode = str(raw_mode)
             else:
                 raise ControlVectorError(
-                    f"{source_label}: unrecognized glp.mode={raw_mode!r}; refusing to load."
+                    f"{source_label}: missing or unrecognized glp.mode={raw_mode!r}; refusing to load."
                 )
 
             spec_ver = _as_int(meta.get("glp.spec_version"), 1)
@@ -634,6 +657,22 @@ class ControlVector:
                     f"(declared {str(declared_probe_sha)[:16]} != computed {computed_probe_sha[:16]})"
                 )
 
+            # GLP v4 biorthogonality check: max |W V^T - I_k| <= 1e-3 in float64
+            eye_k = np.eye(rank, dtype=np.float64)
+            for layer_idx in sorted(probes_out):
+                w_mat = probes_out[layer_idx].astype(np.float64)
+                v_mat = layers_out[layer_idx].astype(np.float64)
+                biorth_err = float(np.max(np.abs(w_mat @ v_mat.T - eye_k)))
+                if not np.isfinite(biorth_err) or biorth_err > 1e-3:
+                    raise ControlVectorError(
+                        f"{source_label}: layer {layer_idx} probe/direction biorthogonality "
+                        f"violation (max |W V^T - I|={biorth_err:.2e} > 1e-3)"
+                    )
+        elif "glp.probe_sha256" in meta:
+            raise ControlVectorError(
+                f"{source_label}: glp.probe_sha256 declared without any probe.* tensors"
+            )
+
         raw_biases = meta.get("glp.layer_biases")
         layer_biases: dict[int, np.ndarray] = {}
         if raw_biases is not None and str(raw_biases).strip():
@@ -713,6 +752,21 @@ class ControlVector:
             warnings.append(
                 "glp.clamp='relu' without glp.orientation_margin: row orientation is unattested."
             )
+        if self.probes is not None:
+            high_layers: list[int] = []
+            max_probe_norm = 0.0
+            for l_idx in sorted(self.probes):
+                norms = np.linalg.norm(self.probes[l_idx].astype(np.float64), axis=-1)
+                l_max = float(np.max(norms)) if norms.size else 0.0
+                if l_max > max_probe_norm:
+                    max_probe_norm = l_max
+                if l_max > 4.0:
+                    high_layers.append(l_idx)
+            if high_layers:
+                warnings.append(
+                    f"Oblique probe norm exceeds 4.0 (max ||w||_2={max_probe_norm:.2f} "
+                    f"at {len(high_layers)} layer(s): {high_layers[:6]}); high gain may amplify noise."
+                )
         return warnings
 
     def to_info_dict(self, provenance_warnings: list[str] | None = None) -> dict[str, Any]:
@@ -798,6 +852,22 @@ class ControlVector:
                     new_norm = torch.linalg.vector_norm(h_new_flat, dim=-1, keepdim=True).clamp_min(1e-8)
                     h_new_flat = h_new_flat * (orig_norm / new_norm)
                 h = h_new_flat.reshape_as(h)
+            elif h.ndim == 4 and self.stream_mode == "single":
+                # Stream 0 only on multi-stream hyper-connection residuals
+                h0 = h[:, :, 0, :]
+                coeffs = torch.matmul(h0, read_dirs.T)  # (bsz, seq, rank)
+                if biases is not None:
+                    coeffs = coeffs - biases
+                if self.projection_clamp == "relu":
+                    coeffs = torch.clamp(coeffs - tau, min=0.0)
+                delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
+                h0_new = h0 - delta
+                if self.preserve_norm:
+                    orig_norm = torch.linalg.vector_norm(h0, dim=-1, keepdim=True)
+                    new_norm = torch.linalg.vector_norm(h0_new, dim=-1, keepdim=True).clamp_min(1e-8)
+                    h0_new = h0_new * (orig_norm / new_norm)
+                h = h.clone()
+                h[:, :, 0, :] = h0_new
             elif h.ndim == 4 and self.stream_mode != "per_stream":
                 # Canonical hyper-connection reduction: project mean over copies, broadcast to all
                 h_mean = h.mean(dim=2)
@@ -830,6 +900,9 @@ class ControlVector:
             offset = (alphas[:, None] * dirs).sum(dim=0)
             if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
                 h = (h.reshape(h.shape[0], h.shape[1], -1) + offset).reshape_as(h)
+            elif h.ndim == 4 and self.stream_mode == "single":
+                h = h.clone()
+                h[:, :, 0, :] = h[:, :, 0, :] + offset
             else:
                 h = h + offset
 
