@@ -335,7 +335,7 @@ class ControlVector:
                 )
 
             spec_ver = _as_int(meta.get("glp.spec_version"), 1)
-            if spec_ver not in (1, 2, 3, 4, 5):
+            if spec_ver not in (1, 2, 3, 4):
                 raise ControlVectorError(
                     f"{source_label}: unsupported glp.spec_version={spec_ver!r}"
                 )
@@ -378,9 +378,9 @@ class ControlVector:
         for tname, arr in tensors.items():
             pm = _PROBE_RE.fullmatch(tname)
             if pm is not None:
-                if spec_ver < 5:
+                if spec_ver < 4:
                     raise ControlVectorError(
-                        f"{source_label}: oblique tensor {tname!r} requires glp.spec_version >= 5"
+                        f"{source_label}: oblique tensor {tname!r} requires glp.spec_version >= 4"
                     )
                 if mode != "project":
                     raise ControlVectorError(
@@ -625,9 +625,9 @@ class ControlVector:
         raw_biases = meta.get("glp.layer_biases")
         layer_biases: dict[int, np.ndarray] = {}
         if raw_biases is not None and str(raw_biases).strip():
-            if spec_ver < 5:
+            if spec_ver < 4:
                 raise ControlVectorError(
-                    f"{source_label}: glp.layer_biases requires glp.spec_version >= 5"
+                    f"{source_label}: glp.layer_biases requires glp.spec_version >= 4"
                 )
             if mode != "project":
                 raise ControlVectorError(
