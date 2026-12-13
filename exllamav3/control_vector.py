@@ -622,6 +622,18 @@ class ControlVector:
                     )
                 probes_out[layer_idx] = np.ascontiguousarray(np.stack(p_rows, axis=0), dtype=np.float32)
 
+            ph = hashlib.sha256()
+            for layer_idx in sorted(probes_out):
+                for j in range(rank):
+                    ph.update(np.ascontiguousarray(probes_out[layer_idx][j], dtype="<f4").tobytes())
+            computed_probe_sha = ph.hexdigest()
+            declared_probe_sha = meta.get("glp.probe_sha256")
+            if declared_probe_sha is not None and str(declared_probe_sha) != computed_probe_sha:
+                raise ControlVectorError(
+                    f"{source_label}: glp.probe_sha256 mismatch "
+                    f"(declared {str(declared_probe_sha)[:16]} != computed {computed_probe_sha[:16]})"
+                )
+
         raw_biases = meta.get("glp.layer_biases")
         layer_biases: dict[int, np.ndarray] = {}
         if raw_biases is not None and str(raw_biases).strip():
