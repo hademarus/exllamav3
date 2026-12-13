@@ -57,6 +57,24 @@ class CaptureContext:
         seq_len = int(x.shape[1])
         if seq_len <= 0:
             return
+        if isinstance(self.position, str) and self.position.startswith("sample_"):
+            try:
+                max_samples = max(1, int(self.position.split("_", 1)[1]))
+            except ValueError as exc:
+                raise ValueError(f"Invalid sample position spec {self.position!r}") from exc
+            if seq_len <= max_samples:
+                idx_list = list(range(seq_len))
+            else:
+                idx_list = sorted({int(i) for i in np.linspace(0, seq_len - 1, num=max_samples)})
+            rows = x[0, idx_list].float()  # (K, hidden) or (K, streams, hidden)
+            if rows.ndim == 3:
+                if self.stream_mode == "mean":
+                    rows = rows.mean(dim=1)
+                elif self.stream_mode == "concat":
+                    rows = rows.reshape(rows.shape[0], -1)
+            self.results[(layer_idx, site)] = rows.detach().cpu().contiguous().numpy()
+            return
+
         if self.position == "last_prompt_token":
             pos = seq_len - 1
         elif isinstance(self.position, int):
