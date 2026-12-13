@@ -48,6 +48,7 @@ class TransformerBlock(Module):
         self.key_layer_scalar = key_layer_scalar
         self.key_attn_resid_scalar = key_attn_resid_scalar
         self.key_mlp_resid_scalar = key_mlp_resid_scalar
+        self._visit_idx_cache: dict[int, int] = {}
         self.layer_scalar_t = None
         self.layer_scalar_f = None
         self.attn_resid_scalar = None
@@ -141,6 +142,25 @@ class TransformerBlock(Module):
             hc_flush(params)
         return super().prepare_for_device(x, params)
 
+    def _effective_layer_idx(self, instance: int) -> int | None:
+        """Map `(physical layer_idx, loop instance)` to sequential execution step when looped."""
+        if self.layer_idx is None:
+            return None
+        lmap = getattr(self.config, "layer_map", None) if self.config is not None else None
+        if not lmap:
+            return self.layer_idx
+        cached = self._visit_idx_cache.get(instance)
+        if cached is not None:
+            return cached
+        seen = 0
+        for visit_idx, phys_idx in enumerate(lmap):
+            if phys_idx == self.layer_idx:
+                if seen == instance:
+                    self._visit_idx_cache[instance] = visit_idx
+                    return visit_idx
+                seen += 1
+        return self.layer_idx
+
     @override
     def forward(
         self,
@@ -153,6 +173,7 @@ class TransformerBlock(Module):
         # pairs on models that run layers more than once
         export_state = params.get("export_state_layers")
         instance = params.get("layer_instance", 0)
+        eff_layer_idx = self._effective_layer_idx(instance)
         export_state = export_state and (
             (self.layer_idx in export_state and instance == 0) or (self.layer_idx, instance) in export_state
         )
@@ -163,7 +184,7 @@ class TransformerBlock(Module):
             cvecs is not None
             and "mtp" not in self.key.lower()
             and not params.get("is_draft")
-            and has_active_control_vector(cvecs, self.layer_idx)
+            and has_active_control_vector(cvecs, eff_layer_idx)
         )
 
         # Opt-in hidden-state capture for trunk decoder blocks
@@ -372,9 +393,13 @@ class TransformerBlock(Module):
 
         if active_cvec:
             hc_flush(params)
+            # Block attention-residual stacks store the active running state in slot 0
+            # (slots 1.. are frozen block states and previous-pass loop messages)
+            is_attn_res = tail_hc is not None and tail_hc.__class__.__name__ == "AttnResidual"
+            cvec_target = x[:, :, 0] if (is_attn_res and x.ndim == 4) else x
             apply_control_vectors_(
-                x,
-                self.layer_idx,
+                cvec_target,
+                eff_layer_idx,
                 cvecs,
                 steer_from_pos=int(params.get("control_vector_from_pos", 0)),
             )
