@@ -38,9 +38,9 @@ class CaptureContext:
                 raise ValueError(
                     f"Unsupported capture site {s!r}; supported: {list(SUPPORTED_CAPTURE_SITES)}"
                 )
-        if stream_mode not in ("mean", "per_stream", "concat"):
+        if stream_mode not in ("mean", "per_stream", "concat", "single"):
             raise ValueError(
-                f"Unsupported stream_mode {stream_mode!r}; expected 'mean', 'per_stream', or 'concat'"
+                f"Unsupported stream_mode {stream_mode!r}; expected 'mean', 'per_stream', 'concat', or 'single'"
             )
         self.position = position
         self.stream_mode = stream_mode
@@ -57,25 +57,32 @@ class CaptureContext:
         seq_len = int(x.shape[1])
         if seq_len <= 0:
             return
-        if isinstance(self.position, str) and self.position.startswith("sample_"):
-            try:
-                max_samples = max(1, int(self.position.split("_", 1)[1]))
-            except ValueError as exc:
-                raise ValueError(f"Invalid sample position spec {self.position!r}") from exc
-            if seq_len <= max_samples:
+        if self.position == "all" or (
+            isinstance(self.position, str) and self.position.startswith("sample_")
+        ):
+            if self.position == "all":
                 idx_list = list(range(seq_len))
             else:
-                idx_list = sorted({int(i) for i in np.linspace(0, seq_len - 1, num=max_samples)})
+                try:
+                    max_samples = max(1, int(self.position.split("_", 1)[1]))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid sample position spec {self.position!r}") from exc
+                if seq_len <= max_samples:
+                    idx_list = list(range(seq_len))
+                else:
+                    idx_list = sorted({int(i) for i in np.linspace(0, seq_len - 1, num=max_samples)})
             rows = x[0, idx_list].float()  # (K, hidden) or (K, streams, hidden)
             if rows.ndim == 3:
                 if self.stream_mode == "mean":
                     rows = rows.mean(dim=1)
+                elif self.stream_mode == "single":
+                    rows = rows[:, 0]
                 elif self.stream_mode == "concat":
                     rows = rows.reshape(rows.shape[0], -1)
             self.results[(layer_idx, site)] = rows.detach().cpu().contiguous().numpy()
             return
 
-        if self.position == "last_prompt_token":
+        if self.position in ("last_prompt_token", "last"):
             pos = seq_len - 1
         elif isinstance(self.position, int):
             pos = self.position
@@ -90,6 +97,8 @@ class CaptureContext:
         if row.ndim == 2:
             if self.stream_mode == "mean":
                 row = row.mean(dim=0)
+            elif self.stream_mode == "single":
+                row = row[0]
             elif self.stream_mode == "concat":
                 row = row.reshape(-1)
         self.results[(layer_idx, site)] = row.detach().cpu().contiguous().numpy()
@@ -246,7 +255,7 @@ def teacher_forced_logprobs(
             prompt_ids = prompt_ids[:, -max_seq_len:].contiguous()
         full_ids = prompt_ids
         seq_len = int(full_ids.shape[1])
-        if seq_len >= 2:
+        if include_prompt_nll and seq_len >= 2:
             num_scored = min(seq_len - 1, max_pos)
             last_tokens_only = num_scored + 1
             target_ids = full_ids[0, seq_len - num_scored :].tolist()
@@ -267,7 +276,7 @@ def teacher_forced_logprobs(
         params["control_vectors"] = [control_vector]
         if (
             getattr(control_vector, "apply_scope", "all") == "decode_only"
-            and continuation is not None
+            and cont_ids is not None
             and prompt_ids.shape[1] > 1
         ):
             params["control_vector_from_pos"] = int(prompt_ids.shape[1]) - 1
@@ -277,7 +286,7 @@ def teacher_forced_logprobs(
 
     logits = model.forward(full_ids, params)
     unpadded_vocab = int(getattr(model.config, "unpadded_vocab_size", model.config.vocab_size))
-    logits = logits[0, logit_offset : logit_offset + num_scored, :unpadded_vocab].float()
+    logits = logits[0, logit_offset : logit_offset + num_scored, :unpadded_vocab].double()
     log_probs = F.log_softmax(logits, dim=-1)
 
     vocab_size = int(log_probs.shape[-1])
@@ -319,8 +328,9 @@ def teacher_forced_logprobs(
                 }
             )
     else:
-        tid = int(top_idxs_cpu[0][0])
-        lp = float(top_vals_cpu[0][0])
+        best_idx = int(np.argmax(top_vals_cpu[0])) if top_vals_cpu[0] else 0
+        tid = int(top_idxs_cpu[0][best_idx])
+        lp = float(top_vals_cpu[0][best_idx])
         nll_sum = -lp
         positions.append(
             {
