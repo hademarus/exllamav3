@@ -34,6 +34,7 @@ _GGUF_SCALAR_FMT = {
     12: "<d",
 }
 _DIRECTION_RE = re.compile(r"direction\.(\d+)(?:\.(\d+))?")
+_PROBE_RE = re.compile(r"probe\.(\d+)(?:\.(\d+))?")
 _VALID_HOOK_POINTS = frozenset(
     {
         "residual_stream_post_layer",
@@ -152,6 +153,42 @@ def _parse_layer_scales(raw: Any) -> dict[int, float]:
     return out
 
 
+def _parse_layer_biases(raw: Any, rank: int) -> dict[int, np.ndarray]:
+    """Parse `glp.layer_biases` (`L:b` for rank 1 or `L.j:b` for rank k)."""
+    if raw is None or raw == "":
+        return {}
+    grouped: dict[int, dict[int, float]] = {}
+    for tok in str(raw).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        if ":" not in s:
+            raise ControlVectorError(f"Malformed glp.layer_biases entry {s!r}")
+        k_s, v_s = s.split(":", 1)
+        k_s = k_s.strip()
+        if "." in k_s:
+            l_part, j_part = k_s.split(".", 1)
+            layer_idx, dir_idx = int(l_part.strip()), int(j_part.strip())
+        else:
+            layer_idx, dir_idx = int(k_s), 0
+        if dir_idx < 0 or dir_idx >= rank:
+            raise ControlVectorError(
+                f"glp.layer_biases index {dir_idx} out of range for rank={rank}"
+            )
+        val = float(v_s.strip())
+        if not np.isfinite(val):
+            raise ControlVectorError(f"Non-finite glp.layer_biases value {s!r}")
+        grouped.setdefault(layer_idx, {})[dir_idx] = val
+    out: dict[int, np.ndarray] = {}
+    for layer_idx, dmap in sorted(grouped.items()):
+        if sorted(dmap) != list(range(rank)):
+            raise ControlVectorError(
+                f"glp.layer_biases layer {layer_idx} missing indices (got {sorted(dmap)}, expected 0..{rank - 1})"
+            )
+        out[layer_idx] = np.asarray([dmap[j] for j in range(rank)], dtype=np.float32)
+    return out
+
+
 class ControlVector:
     """Validated runtime control vector supporting GLP v1/v2/v3 and llama.cpp additive GGUF."""
 
@@ -175,6 +212,8 @@ class ControlVector:
         layer_taus: dict[int, float] | None = None,
         apply_scope: str = "all",
         preserve_norm: bool = False,
+        probes: dict[int, np.ndarray] | None = None,
+        layer_biases: dict[int, np.ndarray] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
@@ -186,6 +225,8 @@ class ControlVector:
         self.alpha_default = alpha_default
         self.layers = layers  # layer_idx -> float32 ndarray shape (rank, hidden_size)
         self.layer_alphas = layer_alphas  # layer_idx -> float32 ndarray shape (rank,)
+        self.probes = probes  # optional oblique read vectors: layer_idx -> (rank, hidden_size)
+        self.layer_biases = layer_biases or {}  # optional affine biases: layer_idx -> (rank,)
         self.hidden_size = hidden_size
         self.content_sha256 = content_sha256
         self.stream_mode = stream_mode
@@ -196,7 +237,10 @@ class ControlVector:
         self.preserve_norm = preserve_norm
         self.metadata = metadata or {}
         self.runtime_digest = self._compute_runtime_digest()
-        self._device_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._device_cache: dict[
+            tuple[int, torch.device],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+        ] = {}
 
     def _compute_runtime_digest(self) -> str:
         """Canonical SHA-256 of full runtime operator (tensors + scales + clamp + tau + layout)."""
@@ -225,6 +269,16 @@ class ControlVector:
                 str(L): round(float(t), 8) for L, t in sorted(self.layer_taus.items())
             },
         }
+        if self.probes is not None:
+            ph = hashlib.sha256()
+            for L in self.sorted_layers:
+                ph.update(np.ascontiguousarray(self.probes[L], dtype="<f4").tobytes())
+            payload["probes_sha256"] = ph.hexdigest()
+        if self.layer_biases:
+            payload["layer_biases"] = {
+                str(L): [round(float(b), 8) for b in self.layer_biases[L].tolist()]
+                for L in sorted(self.layer_biases)
+            }
         import json as _json
 
         h.update(_json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
@@ -281,7 +335,7 @@ class ControlVector:
                 )
 
             spec_ver = _as_int(meta.get("glp.spec_version"), 1)
-            if spec_ver not in (1, 2, 3, 4):
+            if spec_ver not in (1, 2, 3, 4, 5):
                 raise ControlVectorError(
                     f"{source_label}: unsupported glp.spec_version={spec_ver!r}"
                 )
@@ -317,10 +371,31 @@ class ControlVector:
             layer_scales = {}
 
         grouped: dict[int, dict[int, np.ndarray]] = {}
+        grouped_probes: dict[int, dict[int, np.ndarray]] = {}
         widths: set[int] = set()
         raw_ordered: list[tuple[tuple[int, int], bytes]] = []
 
         for tname, arr in tensors.items():
+            pm = _PROBE_RE.fullmatch(tname)
+            if pm is not None:
+                if spec_ver < 5:
+                    raise ControlVectorError(
+                        f"{source_label}: oblique tensor {tname!r} requires glp.spec_version >= 5"
+                    )
+                if mode != "project":
+                    raise ControlVectorError(
+                        f"{source_label}: oblique tensor {tname!r} requires glp.mode='project'"
+                    )
+                p_layer = int(pm.group(1))
+                p_dir = int(pm.group(2)) if pm.group(2) is not None else 0
+                p_vec = np.asarray(arr, dtype=np.float32).reshape(-1)
+                if not np.isfinite(p_vec).all() or not np.any(p_vec):
+                    raise ControlVectorError(f"{source_label}: {tname} must be finite and non-zero")
+                grouped_probes.setdefault(p_layer, {})[p_dir] = p_vec
+                continue
+            if tname.startswith("probe."):
+                raise ControlVectorError(f"{source_label}: malformed tensor name {tname!r}")
+
             m = _DIRECTION_RE.fullmatch(tname)
             if m is None:
                 if tname.startswith("direction."):
@@ -528,6 +603,43 @@ class ControlVector:
                     f"{source_label}: negative glp.layer_taus[{l_idx}]={l_tau!r}"
                 )
 
+        probes_out: dict[int, np.ndarray] | None = None
+        if grouped_probes:
+            if sorted(grouped_probes) != sorted(grouped):
+                raise ControlVectorError(
+                    f"{source_label}: probe.* layer set {sorted(grouped_probes)} != direction.* layers {sorted(grouped)}"
+                )
+            probes_out = {}
+            for layer_idx, pmap in sorted(grouped_probes.items()):
+                if sorted(pmap) != list(range(rank)):
+                    raise ControlVectorError(
+                        f"{source_label}: probe layer {layer_idx} indices {sorted(pmap)} != 0..{rank - 1}"
+                    )
+                p_rows = [pmap[j] for j in range(rank)]
+                if any(int(r.size) != hidden_size for r in p_rows):
+                    raise ControlVectorError(
+                        f"{source_label}: probe layer {layer_idx} width mismatch (expected {hidden_size})"
+                    )
+                probes_out[layer_idx] = np.ascontiguousarray(np.stack(p_rows, axis=0), dtype=np.float32)
+
+        raw_biases = meta.get("glp.layer_biases")
+        layer_biases: dict[int, np.ndarray] = {}
+        if raw_biases is not None and str(raw_biases).strip():
+            if spec_ver < 5:
+                raise ControlVectorError(
+                    f"{source_label}: glp.layer_biases requires glp.spec_version >= 5"
+                )
+            if mode != "project":
+                raise ControlVectorError(
+                    f"{source_label}: glp.layer_biases requires glp.mode='project'"
+                )
+            layer_biases = _parse_layer_biases(raw_biases, rank)
+            for l_idx in layer_biases:
+                if l_idx not in layers_out:
+                    raise ControlVectorError(
+                        f"{source_label}: glp.layer_biases layer {l_idx} not in tensor layers"
+                    )
+
         raw_scope = str(meta.get("controlvector.apply_scope") or "all").strip().lower()
         if raw_scope not in ("all", "decode_only"):
             raise ControlVectorError(
@@ -553,6 +665,8 @@ class ControlVector:
             layer_taus=layer_taus,
             apply_scope=raw_scope,
             preserve_norm=preserve_norm,
+            probes=probes_out,
+            layer_biases=layer_biases,
             metadata=meta,
         )
 
@@ -604,21 +718,35 @@ class ControlVector:
             "projection_tau": self.projection_tau,
             "apply_scope": self.apply_scope,
             "preserve_norm": self.preserve_norm,
+            "oblique": self.probes is not None or bool(self.layer_biases),
             "layers": self.sorted_layers,
             "content_sha256": self.content_sha256,
             "runtime_digest": self.runtime_digest,
             "provenance_warnings": list(provenance_warnings or []),
         }
 
-    def _get_device_tensors(self, layer_idx: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _get_device_tensors(
+        self, layer_idx: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         key = (layer_idx, device)
         cached = self._device_cache.get(key)
         if cached is not None:
             return cached
         dirs = torch.from_numpy(self.layers[layer_idx]).to(device=device, dtype=torch.float32)
+        read_dirs = (
+            torch.from_numpy(self.probes[layer_idx]).to(device=device, dtype=torch.float32)
+            if self.probes is not None
+            else dirs
+        )
         alphas = torch.from_numpy(self.layer_alphas[layer_idx]).to(device=device, dtype=torch.float32)
-        self._device_cache[key] = (dirs, alphas)
-        return dirs, alphas
+        bias_np = self.layer_biases.get(layer_idx)
+        biases = (
+            torch.from_numpy(bias_np).to(device=device, dtype=torch.float32)
+            if bias_np is not None
+            else None
+        )
+        self._device_cache[key] = (dirs, read_dirs, alphas, biases)
+        return dirs, read_dirs, alphas, biases
 
     def apply_layer_(
         self,
@@ -636,7 +764,7 @@ class ControlVector:
         else:
             target = x
 
-        dirs, alphas = self._get_device_tensors(layer_idx, target.device)
+        dirs, read_dirs, alphas, biases = self._get_device_tensors(layer_idx, target.device)
         orig_dtype = target.dtype
         h = target.float()
 
@@ -646,7 +774,9 @@ class ControlVector:
             if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
                 # Stream-major concatenated multi-stream residual space (bsz, seq, S*H)
                 h_flat = h.reshape(h.shape[0], h.shape[1], -1)
-                coeffs = torch.matmul(h_flat, dirs.T)  # (bsz, seq, rank)
+                coeffs = torch.matmul(h_flat, read_dirs.T)  # (bsz, seq, rank)
+                if biases is not None:
+                    coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)
@@ -659,7 +789,9 @@ class ControlVector:
             elif h.ndim == 4 and self.stream_mode != "per_stream":
                 # Canonical hyper-connection reduction: project mean over copies, broadcast to all
                 h_mean = h.mean(dim=2)
-                coeffs = torch.matmul(h_mean, dirs.T)  # (bsz, seq, rank)
+                coeffs = torch.matmul(h_mean, read_dirs.T)  # (bsz, seq, rank)
+                if biases is not None:
+                    coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
@@ -670,7 +802,9 @@ class ControlVector:
                     h_new = h_new * (orig_norm / new_norm)
                 h = h_new
             else:
-                coeffs = torch.matmul(h, dirs.T)  # (..., rank)
+                coeffs = torch.matmul(h, read_dirs.T)  # (..., rank)
+                if biases is not None:
+                    coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
                 delta = torch.matmul(coeffs * alphas, dirs)
