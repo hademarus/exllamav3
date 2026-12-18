@@ -358,7 +358,7 @@ class ControlVector:
                 )
 
             spec_ver = _as_int(meta.get("glp.spec_version"), 1)
-            if spec_ver not in (1, 2, 3, 4):
+            if spec_ver not in (1, 2, 3, 4, 5):
                 raise ControlVectorError(
                     f"{source_label}: unsupported glp.spec_version={spec_ver!r}"
                 )
@@ -691,12 +691,77 @@ class ControlVector:
                         f"{source_label}: glp.layer_biases layer {l_idx} not in tensor layers"
                     )
 
-        raw_scope = str(meta.get("controlvector.apply_scope") or "all").strip().lower()
-        if raw_scope not in ("all", "decode_only"):
+        has_native_scope = "glp.apply_scope" in meta
+        has_legacy_scope = "controlvector.apply_scope" in meta
+        native_scope: str | None = None
+        legacy_scope: str | None = None
+        if has_native_scope:
+            if spec_ver < 5:
+                raise ControlVectorError(
+                    f"{source_label}: glp.apply_scope requires glp.spec_version >= 5 (got {spec_ver})"
+                )
+            raw_ns = meta.get("glp.apply_scope")
+            if not isinstance(raw_ns, str):
+                raise ControlVectorError(
+                    f"{source_label}: glp.apply_scope must be a string, got {type(raw_ns).__name__}"
+                )
+            native_scope = raw_ns.strip().lower()
+            if native_scope not in ("all", "decode_only"):
+                raise ControlVectorError(
+                    f"{source_label}: unsupported glp.apply_scope={raw_ns!r}"
+                )
+        if has_legacy_scope:
+            raw_ls = meta.get("controlvector.apply_scope")
+            if not isinstance(raw_ls, str):
+                raise ControlVectorError(
+                    f"{source_label}: controlvector.apply_scope must be a string, got {type(raw_ls).__name__}"
+                )
+            legacy_scope = raw_ls.strip().lower()
+            if legacy_scope not in ("all", "decode_only"):
+                raise ControlVectorError(
+                    f"{source_label}: unsupported controlvector.apply_scope={raw_ls!r}"
+                )
+        if native_scope is not None and legacy_scope is not None and native_scope != legacy_scope:
             raise ControlVectorError(
-                f"{source_label}: unsupported controlvector.apply_scope={raw_scope!r}"
+                f"{source_label}: conflicting apply_scope keys "
+                f"(glp.apply_scope={native_scope!r} != controlvector.apply_scope={legacy_scope!r})"
             )
-        preserve_norm = bool(meta.get("controlvector.preserve_norm", False))
+        raw_scope = native_scope or legacy_scope or "all"
+
+        has_native_pn = "glp.preserve_norm" in meta
+        has_legacy_pn = "controlvector.preserve_norm" in meta
+        native_pn: bool | None = None
+        legacy_pn: bool | None = None
+        if has_native_pn:
+            if spec_ver < 5:
+                raise ControlVectorError(
+                    f"{source_label}: glp.preserve_norm requires glp.spec_version >= 5 (got {spec_ver})"
+                )
+            raw_npn = meta.get("glp.preserve_norm")
+            if not isinstance(raw_npn, bool):
+                raise ControlVectorError(
+                    f"{source_label}: glp.preserve_norm must be bool, got {type(raw_npn).__name__}"
+                )
+            native_pn = raw_npn
+        if has_legacy_pn:
+            raw_lpn = meta.get("controlvector.preserve_norm")
+            if not isinstance(raw_lpn, bool):
+                raise ControlVectorError(
+                    f"{source_label}: controlvector.preserve_norm must be bool, got {type(raw_lpn).__name__}"
+                )
+            legacy_pn = raw_lpn
+        if native_pn is not None and legacy_pn is not None and native_pn != legacy_pn:
+            raise ControlVectorError(
+                f"{source_label}: conflicting preserve_norm keys "
+                f"(glp.preserve_norm={native_pn!r} != controlvector.preserve_norm={legacy_pn!r})"
+            )
+        preserve_norm = (
+            native_pn if native_pn is not None else (legacy_pn if legacy_pn is not None else False)
+        )
+        if preserve_norm and mode != "project":
+            raise ControlVectorError(
+                f"{source_label}: glp.preserve_norm=true requires glp.mode='project', got {mode!r}"
+            )
 
         return cls(
             name=name,
@@ -836,6 +901,19 @@ class ControlVector:
 
         tau = self.layer_taus.get(layer_idx, self.projection_tau)
 
+        def _restore_norm(
+            h_orig: torch.Tensor, h_new: torch.Tensor, eff_coeffs: torch.Tensor
+        ) -> torch.Tensor:
+            orig_norm = torch.linalg.vector_norm(h_orig, dim=-1, keepdim=True)
+            new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True)
+            fired = (eff_coeffs != 0).any(dim=-1, keepdim=True)
+            if fired.ndim < orig_norm.ndim:
+                fired = fired.unsqueeze(-2)
+            safe_new = torch.where(new_norm > 1e-6, new_norm, torch.ones_like(new_norm))
+            scale = orig_norm / safe_new
+            apply_mask = fired & (orig_norm > 1e-6) & (new_norm > 1e-6) & torch.isfinite(scale) & (scale > 0)
+            return torch.where(apply_mask, h_new * scale, h_new)
+
         if self.mode == "project":
             if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
                 # Stream-major concatenated multi-stream residual space (bsz, seq, S*H)
@@ -845,12 +923,11 @@ class ControlVector:
                     coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)
                 h_new_flat = h_flat - delta
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h_flat, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h_new_flat, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h_new_flat = h_new_flat * (orig_norm / new_norm)
+                    h_new_flat = _restore_norm(h_flat, h_new_flat, eff_coeffs)
                 h = h_new_flat.reshape_as(h)
             elif h.ndim == 4 and self.stream_mode == "single":
                 # Stream 0 only on multi-stream hyper-connection residuals
@@ -860,12 +937,11 @@ class ControlVector:
                     coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)  # (bsz, seq, hidden)
                 h0_new = h0 - delta
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h0, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h0_new, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h0_new = h0_new * (orig_norm / new_norm)
+                    h0_new = _restore_norm(h0, h0_new, eff_coeffs)
                 h = h.clone()
                 h[:, :, 0, :] = h0_new
             elif h.ndim == 4 and self.stream_mode != "per_stream":
@@ -876,12 +952,11 @@ class ControlVector:
                     coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)  # (bsz, seq, hidden)
                 h_new = h - delta.unsqueeze(2)
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h_new = h_new * (orig_norm / new_norm)
+                    h_new = _restore_norm(h, h_new, eff_coeffs)
                 h = h_new
             else:
                 coeffs = torch.matmul(h, read_dirs.T)  # (..., rank)
@@ -889,12 +964,11 @@ class ControlVector:
                     coeffs = coeffs - biases
                 if self.projection_clamp == "relu":
                     coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)
                 h_new = h - delta
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h_new = h_new * (orig_norm / new_norm)
+                    h_new = _restore_norm(h, h_new, eff_coeffs)
                 h = h_new
         else:
             offset = (alphas[:, None] * dirs).sum(dim=0)

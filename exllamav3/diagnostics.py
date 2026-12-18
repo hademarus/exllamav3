@@ -193,6 +193,11 @@ def capture_hidden_states(
             params["sim_kvq"] = sim_kvq
         if cvecs is not None:
             params["control_vectors"] = cvecs
+            if (
+                any(getattr(cv, "apply_scope", "all") == "decode_only" for cv in cvecs)
+                and ids.shape[1] > 1
+            ):
+                params["control_vector_from_pos"] = int(ids.shape[1]) - 1
         if n_prev:
             params["prev_ids"] = torch.full((1, n_prev), -1, dtype=torch.long)
 
@@ -276,7 +281,7 @@ def teacher_forced_logprobs(
         params["control_vectors"] = [control_vector]
         if (
             getattr(control_vector, "apply_scope", "all") == "decode_only"
-            and cont_ids is not None
+            and (cont_ids is not None or not include_prompt_nll)
             and prompt_ids.shape[1] > 1
         ):
             params["control_vector_from_pos"] = int(prompt_ids.shape[1]) - 1
