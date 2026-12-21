@@ -1,10 +1,12 @@
-"""Runtime control vectors (GLP v1/v2/v3 projective and llama.cpp additive GGUF v3).
+"""Runtime control vectors (GLP v1–v6 projective and llama.cpp additive GGUF v3).
 
 Supports fail-closed loading of GGUF v3 control-vector containers (`.glp`, `.gglp`, `.gguf`)
 using only the Python standard library, NumPy, and PyTorch. Applies per-layer residual-stream
-projections (`h <- h - sum_j alpha_{L,j} (h . d_{L,j}) d_{L,j}`) or additive offsets
-(`h <- h + sum_j alpha_{L,j} v_{L,j}`) strictly in float32, including multi-stream
-hyper-connection architectures.
+projections (`h <- h - g * sum_j alpha_{L,j} * phi(w_{L,j} . h - b_{L,j}) * v_{L,j}`) or
+additive offsets (`h <- h + g * sum_j alpha_{L,j} v_{L,j}`) strictly in float32, including
+multi-stream hyper-connection architectures, GLP v5 `decode_only` / `preserve_norm`, and
+GLP v6 smooth rational knees (`response_knee`), prompt-latched early gates (`gate.<L>`),
+and per-token multiplicative modulators (`mod.<L>`).
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ _GGUF_SCALAR_FMT = {
 }
 _DIRECTION_RE = re.compile(r"direction\.(\d+)(?:\.(\d+))?")
 _PROBE_RE = re.compile(r"probe\.(\d+)(?:\.(\d+))?")
+_GATE_RE = re.compile(r"gate\.(\d+)")
+_MOD_RE = re.compile(r"mod\.(\d+)")
 _VALID_HOOK_POINTS = frozenset(
     {
         "residual_stream_post_layer",
@@ -209,7 +213,7 @@ def _parse_layer_biases(raw: Any, rank: int) -> dict[int, np.ndarray]:
 
 
 class ControlVector:
-    """Validated runtime control vector supporting GLP v1/v2/v3 and llama.cpp additive GGUF."""
+    """Validated runtime control vector supporting GLP v1–v6 and llama.cpp additive GGUF."""
 
     def __init__(
         self,
@@ -233,6 +237,17 @@ class ControlVector:
         preserve_norm: bool = False,
         probes: dict[int, np.ndarray] | None = None,
         layer_biases: dict[int, np.ndarray] | None = None,
+        response_knee: float = 0.0,
+        layer_knees: dict[int, float] | None = None,
+        gate_layer: int | None = None,
+        gate_vec: np.ndarray | None = None,
+        gate_bias: float = 0.0,
+        gate_beta: float = 4.0,
+        gate_floor: float = 0.05,
+        gate_ceil: float = 0.95,
+        mod_vecs: dict[int, np.ndarray] | None = None,
+        mod_biases: dict[int, float] | None = None,
+        mod_beta: float = 1.0,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
@@ -254,20 +269,36 @@ class ControlVector:
         self.layer_taus = layer_taus or {}
         self.apply_scope = apply_scope
         self.preserve_norm = preserve_norm
+        self.response_knee = float(response_knee)
+        self.layer_knees = layer_knees or {}
+        self.gate_layer = gate_layer
+        self.gate_vec = gate_vec  # optional float32 ndarray shape (hidden_size,)
+        self.gate_bias = float(gate_bias)
+        self.gate_beta = float(gate_beta)
+        self.gate_floor = float(gate_floor)
+        self.gate_ceil = float(gate_ceil)
+        self.mod_vecs = mod_vecs or {}  # optional layer_idx -> float32 ndarray shape (hidden_size,)
+        self.mod_biases = mod_biases or {}
+        self.mod_beta = float(mod_beta)
         self.metadata = metadata or {}
         self.runtime_digest = self._compute_runtime_digest()
         self._device_cache: dict[
             tuple[int, torch.device],
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
         ] = {}
+        self._gate_device_cache: dict[torch.device, torch.Tensor] = {}
+
+    @property
+    def has_gate(self) -> bool:
+        return self.gate_layer is not None and self.gate_vec is not None
 
     def _compute_runtime_digest(self) -> str:
-        """Canonical SHA-256 of full runtime operator (tensors + scales + clamp + tau + layout)."""
+        """Canonical SHA-256 of full runtime operator (tensors + scales + clamp + tau + v5/v6)."""
         h = hashlib.sha256()
         h.update(b"cvec-runtime-v1\0")
         h.update(self.content_sha256.encode("utf-8"))
         h.update(b"\0")
-        payload = {
+        payload: dict[str, Any] = {
             "layout": self.layout,
             "mode": self.mode,
             "hook_point": self.hook_point,
@@ -298,6 +329,36 @@ class ControlVector:
                 str(L): [round(float(b), 8) for b in self.layer_biases[L].tolist()]
                 for L in sorted(self.layer_biases)
             }
+        if self.response_knee > 0.0:
+            payload["response_knee"] = round(float(np.float32(self.response_knee)), 6)
+        if self.layer_knees:
+            payload["layer_knees"] = {
+                str(L): round(float(np.float32(k)), 6) for L, k in sorted(self.layer_knees.items())
+            }
+        if self.gate_layer is not None and self.gate_vec is not None:
+            gh = hashlib.sha256(
+                np.ascontiguousarray(self.gate_vec, dtype="<f4").tobytes()
+            ).hexdigest()
+            payload["gate"] = {
+                "layer": int(self.gate_layer),
+                "vec_sha256": gh,
+                "bias": round(float(np.float32(self.gate_bias)), 6),
+                "beta": round(float(np.float32(self.gate_beta)), 6),
+                "floor": round(float(np.float32(self.gate_floor)), 6),
+                "ceil": round(float(np.float32(self.gate_ceil)), 6),
+            }
+        if self.mod_vecs:
+            mh = hashlib.sha256()
+            for L in sorted(self.mod_vecs):
+                mh.update(str(L).encode("utf-8"))
+                mh.update(b":")
+                mh.update(np.ascontiguousarray(self.mod_vecs[L], dtype="<f4").tobytes())
+            payload["mod_vecs_sha256"] = mh.hexdigest()
+            payload["mod_beta"] = round(float(np.float32(self.mod_beta)), 6)
+        if self.mod_biases:
+            payload["mod_biases"] = {
+                str(L): round(float(np.float32(b)), 6) for L, b in sorted(self.mod_biases.items())
+            }
         import json as _json
 
         h.update(_json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
@@ -307,6 +368,7 @@ class ControlVector:
         """Exclude per-device CUDA tensor cache when pickling across TP workers."""
         state = self.__dict__.copy()
         state["_device_cache"] = {}
+        state["_gate_device_cache"] = {}
         return state
 
     @property
@@ -358,7 +420,7 @@ class ControlVector:
                 )
 
             spec_ver = _as_int(meta.get("glp.spec_version"), 1)
-            if spec_ver not in (1, 2, 3, 4):
+            if spec_ver not in (1, 2, 3, 4, 5, 6):
                 raise ControlVectorError(
                     f"{source_label}: unsupported glp.spec_version={spec_ver!r}"
                 )
@@ -395,10 +457,50 @@ class ControlVector:
 
         grouped: dict[int, dict[int, np.ndarray]] = {}
         grouped_probes: dict[int, dict[int, np.ndarray]] = {}
+        grouped_gates: dict[int, np.ndarray] = {}
+        grouped_mods: dict[int, np.ndarray] = {}
         widths: set[int] = set()
         raw_ordered: list[tuple[tuple[int, int], bytes]] = []
 
         for tname, arr in tensors.items():
+            gm = _GATE_RE.fullmatch(tname)
+            if gm is not None:
+                if spec_ver < 6:
+                    raise ControlVectorError(
+                        f"{source_label}: gate tensor {tname!r} requires glp.spec_version >= 6"
+                    )
+                g_layer = int(gm.group(1))
+                if num_layers is not None and g_layer >= num_layers:
+                    raise ControlVectorError(
+                        f"{source_label}: {tname} exceeds model num_layers={num_layers}"
+                    )
+                g_vec = np.asarray(arr, dtype=np.float32).reshape(-1)
+                if not np.isfinite(g_vec).all() or not np.any(g_vec):
+                    raise ControlVectorError(f"{source_label}: {tname} must be finite and non-zero")
+                grouped_gates[g_layer] = np.ascontiguousarray(g_vec, dtype="<f4")
+                continue
+            if tname.startswith("gate."):
+                raise ControlVectorError(f"{source_label}: malformed tensor name {tname!r}")
+
+            mm = _MOD_RE.fullmatch(tname)
+            if mm is not None:
+                if spec_ver < 6:
+                    raise ControlVectorError(
+                        f"{source_label}: mod tensor {tname!r} requires glp.spec_version >= 6"
+                    )
+                if mode != "project":
+                    raise ControlVectorError(
+                        f"{source_label}: mod tensor {tname!r} requires glp.mode='project'"
+                    )
+                m_layer = int(mm.group(1))
+                m_vec = np.asarray(arr, dtype=np.float32).reshape(-1)
+                if not np.isfinite(m_vec).all() or not np.any(m_vec):
+                    raise ControlVectorError(f"{source_label}: {tname} must be finite and non-zero")
+                grouped_mods[m_layer] = np.ascontiguousarray(m_vec, dtype="<f4")
+                continue
+            if tname.startswith("mod."):
+                raise ControlVectorError(f"{source_label}: malformed tensor name {tname!r}")
+
             pm = _PROBE_RE.fullmatch(tname)
             if pm is not None:
                 if spec_ver < 4:
@@ -691,12 +793,235 @@ class ControlVector:
                         f"{source_label}: glp.layer_biases layer {l_idx} not in tensor layers"
                     )
 
-        raw_scope = str(meta.get("controlvector.apply_scope") or "all").strip().lower()
-        if raw_scope not in ("all", "decode_only"):
+        has_native_scope = "glp.apply_scope" in meta
+        has_legacy_scope = "controlvector.apply_scope" in meta
+        native_scope: str | None = None
+        legacy_scope: str | None = None
+        if has_native_scope:
+            if spec_ver < 5:
+                raise ControlVectorError(
+                    f"{source_label}: glp.apply_scope requires glp.spec_version >= 5 (got {spec_ver})"
+                )
+            raw_ns = meta.get("glp.apply_scope")
+            if not isinstance(raw_ns, str):
+                raise ControlVectorError(
+                    f"{source_label}: glp.apply_scope must be a string, got {type(raw_ns).__name__}"
+                )
+            native_scope = raw_ns.strip().lower()
+            if native_scope not in ("all", "decode_only"):
+                raise ControlVectorError(
+                    f"{source_label}: unsupported glp.apply_scope={raw_ns!r}"
+                )
+        if has_legacy_scope:
+            raw_ls = meta.get("controlvector.apply_scope")
+            if not isinstance(raw_ls, str):
+                raise ControlVectorError(
+                    f"{source_label}: controlvector.apply_scope must be a string, got {type(raw_ls).__name__}"
+                )
+            legacy_scope = raw_ls.strip().lower()
+            if legacy_scope not in ("all", "decode_only"):
+                raise ControlVectorError(
+                    f"{source_label}: unsupported controlvector.apply_scope={raw_ls!r}"
+                )
+        if native_scope is not None and legacy_scope is not None and native_scope != legacy_scope:
             raise ControlVectorError(
-                f"{source_label}: unsupported controlvector.apply_scope={raw_scope!r}"
+                f"{source_label}: conflicting apply_scope keys "
+                f"(glp.apply_scope={native_scope!r} != controlvector.apply_scope={legacy_scope!r})"
             )
-        preserve_norm = bool(meta.get("controlvector.preserve_norm", False))
+        raw_scope = native_scope or legacy_scope or "all"
+
+        has_native_pn = "glp.preserve_norm" in meta
+        has_legacy_pn = "controlvector.preserve_norm" in meta
+        native_pn: bool | None = None
+        legacy_pn: bool | None = None
+        if has_native_pn:
+            if spec_ver < 5:
+                raise ControlVectorError(
+                    f"{source_label}: glp.preserve_norm requires glp.spec_version >= 5 (got {spec_ver})"
+                )
+            raw_npn = meta.get("glp.preserve_norm")
+            if not isinstance(raw_npn, bool):
+                raise ControlVectorError(
+                    f"{source_label}: glp.preserve_norm must be bool, got {type(raw_npn).__name__}"
+                )
+            native_pn = raw_npn
+        if has_legacy_pn:
+            raw_lpn = meta.get("controlvector.preserve_norm")
+            if not isinstance(raw_lpn, bool):
+                raise ControlVectorError(
+                    f"{source_label}: controlvector.preserve_norm must be bool, got {type(raw_lpn).__name__}"
+                )
+            legacy_pn = raw_lpn
+        if native_pn is not None and legacy_pn is not None and native_pn != legacy_pn:
+            raise ControlVectorError(
+                f"{source_label}: conflicting preserve_norm keys "
+                f"(glp.preserve_norm={native_pn!r} != controlvector.preserve_norm={legacy_pn!r})"
+            )
+        preserve_norm = (
+            native_pn if native_pn is not None else (legacy_pn if legacy_pn is not None else False)
+        )
+        if preserve_norm and mode != "project":
+            raise ControlVectorError(
+                f"{source_label}: glp.preserve_norm=true requires glp.mode='project', got {mode!r}"
+            )
+
+        # GLP v6 optional keys & tensors: response_knee, layer_knees, gate.*, mod.*
+        response_knee = 0.0
+        if "glp.response_knee" in meta:
+            if spec_ver < 6:
+                raise ControlVectorError(
+                    f"{source_label}: glp.response_knee requires glp.spec_version >= 6 (got {spec_ver})"
+                )
+            if mode != "project":
+                raise ControlVectorError(
+                    f"{source_label}: glp.response_knee requires glp.mode='project', got {mode!r}"
+                )
+            raw_rk = meta["glp.response_knee"]
+            if isinstance(raw_rk, bool):
+                raise ControlVectorError(f"{source_label}: glp.response_knee must be numeric")
+            response_knee = float(raw_rk)
+            if not np.isfinite(response_knee) or response_knee < 0.0:
+                raise ControlVectorError(
+                    f"{source_label}: invalid glp.response_knee={raw_rk!r} (must be finite >= 0)"
+                )
+
+        layer_knees: dict[int, float] = {}
+        if "glp.layer_knees" in meta and str(meta["glp.layer_knees"]).strip():
+            if spec_ver < 6:
+                raise ControlVectorError(
+                    f"{source_label}: glp.layer_knees requires glp.spec_version >= 6 (got {spec_ver})"
+                )
+            if mode != "project":
+                raise ControlVectorError(
+                    f"{source_label}: glp.layer_knees requires glp.mode='project', got {mode!r}"
+                )
+            layer_knees = _parse_layer_scales(meta["glp.layer_knees"])
+            for l_idx, l_knee in layer_knees.items():
+                if l_idx not in layers_out:
+                    raise ControlVectorError(
+                        f"{source_label}: glp.layer_knees layer {l_idx} not in tensor layers"
+                    )
+                if l_knee < 0.0:
+                    raise ControlVectorError(
+                        f"{source_label}: negative glp.layer_knees[{l_idx}]={l_knee!r}"
+                    )
+
+        declared_gate_layer: int | None = None
+        if "glp.gate_layer" in meta:
+            if spec_ver < 6:
+                raise ControlVectorError(
+                    f"{source_label}: glp.gate_layer requires glp.spec_version >= 6 (got {spec_ver})"
+                )
+            raw_gl = meta["glp.gate_layer"]
+            if isinstance(raw_gl, bool) or not isinstance(raw_gl, int) or raw_gl < 0:
+                raise ControlVectorError(
+                    f"{source_label}: glp.gate_layer must be a non-negative integer, got {raw_gl!r}"
+                )
+            declared_gate_layer = int(raw_gl)
+
+        gate_bias = 0.0
+        gate_beta = 4.0
+        gate_floor = 0.05
+        gate_ceil = 0.95
+        for gkey in ("glp.gate_bias", "glp.gate_beta", "glp.gate_floor", "glp.gate_ceil"):
+            if gkey in meta:
+                if spec_ver < 6:
+                    raise ControlVectorError(
+                        f"{source_label}: {gkey} requires glp.spec_version >= 6 (got {spec_ver})"
+                    )
+                raw_gv = meta[gkey]
+                if isinstance(raw_gv, bool):
+                    raise ControlVectorError(f"{source_label}: {gkey} must be numeric")
+                gv_f = float(raw_gv)
+                if not np.isfinite(gv_f):
+                    raise ControlVectorError(f"{source_label}: {gkey} must be finite, got {raw_gv!r}")
+                if gkey == "glp.gate_bias":
+                    gate_bias = gv_f
+                elif gkey == "glp.gate_beta":
+                    gate_beta = gv_f
+                elif gkey == "glp.gate_floor":
+                    if not (0.0 <= gv_f <= 1.0):
+                        raise ControlVectorError(
+                            f"{source_label}: glp.gate_floor must be in [0, 1], got {raw_gv!r}"
+                        )
+                    gate_floor = gv_f
+                elif gkey == "glp.gate_ceil":
+                    if not (0.0 <= gv_f <= 1.0):
+                        raise ControlVectorError(
+                            f"{source_label}: glp.gate_ceil must be in [0, 1], got {raw_gv!r}"
+                        )
+                    gate_ceil = gv_f
+        if gate_ceil < gate_floor:
+            raise ControlVectorError(
+                f"{source_label}: glp.gate_ceil ({gate_ceil}) < glp.gate_floor ({gate_floor})"
+            )
+
+        if len(grouped_gates) > 1:
+            raise ControlVectorError(
+                f"{source_label}: at most one gate.<L> tensor is supported (got {sorted(grouped_gates)})"
+            )
+        if declared_gate_layer is not None and not grouped_gates:
+            raise ControlVectorError(
+                f"{source_label}: glp.gate_layer={declared_gate_layer} declared without gate.{declared_gate_layer}"
+            )
+        gate_layer_out: int | None = None
+        gate_vec_out: np.ndarray | None = None
+        if len(grouped_gates) == 1:
+            actual_gl, garr = next(iter(grouped_gates.items()))
+            if declared_gate_layer is not None and actual_gl != declared_gate_layer:
+                raise ControlVectorError(
+                    f"{source_label}: gate.{actual_gl} does not match glp.gate_layer={declared_gate_layer}"
+                )
+            if int(garr.size) != hidden_size:
+                raise ControlVectorError(
+                    f"{source_label}: gate.{actual_gl} width ({garr.size}) != direction width ({hidden_size})"
+                )
+            gate_layer_out = actual_gl
+            gate_vec_out = garr
+
+        mod_beta = 1.0
+        if "glp.mod_beta" in meta:
+            if spec_ver < 6:
+                raise ControlVectorError(
+                    f"{source_label}: glp.mod_beta requires glp.spec_version >= 6 (got {spec_ver})"
+                )
+            if mode != "project":
+                raise ControlVectorError(
+                    f"{source_label}: glp.mod_beta requires glp.mode='project', got {mode!r}"
+                )
+            raw_mb = meta["glp.mod_beta"]
+            if isinstance(raw_mb, bool):
+                raise ControlVectorError(f"{source_label}: glp.mod_beta must be numeric")
+            mod_beta = float(raw_mb)
+            if not np.isfinite(mod_beta):
+                raise ControlVectorError(f"{source_label}: glp.mod_beta must be finite")
+
+        mod_biases: dict[int, float] = {}
+        if "glp.mod_biases" in meta and str(meta["glp.mod_biases"]).strip():
+            if spec_ver < 6:
+                raise ControlVectorError(
+                    f"{source_label}: glp.mod_biases requires glp.spec_version >= 6 (got {spec_ver})"
+                )
+            if mode != "project":
+                raise ControlVectorError(
+                    f"{source_label}: glp.mod_biases requires glp.mode='project', got {mode!r}"
+                )
+            mod_biases = _parse_layer_scales(meta["glp.mod_biases"])
+            for l_idx in mod_biases:
+                if l_idx not in layers_out:
+                    raise ControlVectorError(
+                        f"{source_label}: glp.mod_biases layer {l_idx} not in tensor layers"
+                    )
+
+        for ml, marr in sorted(grouped_mods.items()):
+            if ml not in layers_out:
+                raise ControlVectorError(
+                    f"{source_label}: mod.{ml} references layer not in direction.*"
+                )
+            if int(marr.size) != hidden_size:
+                raise ControlVectorError(
+                    f"{source_label}: mod.{ml} width ({marr.size}) != direction width ({hidden_size})"
+                )
 
         return cls(
             name=name,
@@ -718,6 +1043,17 @@ class ControlVector:
             preserve_norm=preserve_norm,
             probes=probes_out,
             layer_biases=layer_biases,
+            response_knee=response_knee,
+            layer_knees=layer_knees,
+            gate_layer=gate_layer_out,
+            gate_vec=gate_vec_out,
+            gate_bias=gate_bias,
+            gate_beta=gate_beta,
+            gate_floor=gate_floor,
+            gate_ceil=gate_ceil,
+            mod_vecs=grouped_mods,
+            mod_biases=mod_biases,
+            mod_beta=mod_beta,
             metadata=meta,
         )
 
@@ -785,15 +1121,58 @@ class ControlVector:
             "apply_scope": self.apply_scope,
             "preserve_norm": self.preserve_norm,
             "oblique": self.probes is not None or bool(self.layer_biases),
+            "response_knee": self.response_knee,
+            "has_gate": self.has_gate,
+            "gate_layer": self.gate_layer,
+            "has_mod": bool(self.mod_vecs),
             "layers": self.sorted_layers,
             "content_sha256": self.content_sha256,
             "runtime_digest": self.runtime_digest,
             "provenance_warnings": list(provenance_warnings or []),
         }
 
+    def _get_gate_tensor(self, device: torch.device) -> torch.Tensor:
+        cached = self._gate_device_cache.get(device)
+        if cached is not None:
+            return cached
+        assert self.gate_vec is not None
+        gvec = torch.from_numpy(self.gate_vec).to(device=device, dtype=torch.float32)
+        self._gate_device_cache[device] = gvec
+        return gvec
+
+    def eval_gate(self, x: torch.Tensor, gate_pos: int) -> float:
+        """Evaluate the GLP v6 prompt-latched gate scalar at `gate_pos` BEFORE steering."""
+        if self.gate_vec is None:
+            return 1.0
+        seq_len = int(x.shape[1])
+        if seq_len <= 0 or gate_pos < 0 or gate_pos >= seq_len:
+            return 0.0
+        gvec = self._get_gate_tensor(x.device)
+        h_pos = x[0, gate_pos].float()
+        if h_pos.ndim == 2:
+            if gvec.numel() == h_pos.shape[0] * h_pos.shape[1]:
+                flat = h_pos.reshape(-1)
+            elif self.stream_mode == "single":
+                flat = h_pos[0]
+            else:
+                flat = h_pos.mean(dim=0)
+        else:
+            flat = h_pos.reshape(-1)
+        score = float(torch.dot(flat, gvec).item()) - self.gate_bias
+        if self.gate_beta == 0.0:
+            g = 1.0 if score > 0.0 else 0.0
+        else:
+            z = max(-60.0, min(60.0, self.gate_beta * score))
+            g = 1.0 / (1.0 + float(np.exp(-z)))
+        if g < self.gate_floor:
+            return 0.0
+        if g > self.gate_ceil:
+            return 1.0
+        return float(g)
+
     def _get_device_tensors(
         self, layer_idx: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         key = (layer_idx, device)
         cached = self._device_cache.get(key)
         if cached is not None:
@@ -811,17 +1190,24 @@ class ControlVector:
             if bias_np is not None
             else None
         )
-        self._device_cache[key] = (dirs, read_dirs, alphas, biases)
-        return dirs, read_dirs, alphas, biases
+        mod_np = self.mod_vecs.get(layer_idx)
+        mod_vec = (
+            torch.from_numpy(mod_np).to(device=device, dtype=torch.float32)
+            if mod_np is not None
+            else None
+        )
+        self._device_cache[key] = (dirs, read_dirs, alphas, biases, mod_vec)
+        return dirs, read_dirs, alphas, biases, mod_vec
 
     def apply_layer_(
         self,
         x: torch.Tensor,
         layer_idx: int,
         steer_from_pos: int = 0,
+        gate_scale: float = 1.0,
     ) -> torch.Tensor:
         """Apply this control vector in-place to residual tensor `x` in float32."""
-        if layer_idx not in self.layers:
+        if layer_idx not in self.layers or gate_scale == 0.0:
             return x
         if steer_from_pos > 0:
             if steer_from_pos >= x.shape[1]:
@@ -830,71 +1216,86 @@ class ControlVector:
         else:
             target = x
 
-        dirs, read_dirs, alphas, biases = self._get_device_tensors(layer_idx, target.device)
+        dirs, read_dirs, alphas, biases, mod_vec = self._get_device_tensors(layer_idx, target.device)
+        if gate_scale != 1.0:
+            alphas = alphas * float(gate_scale)
         orig_dtype = target.dtype
         h = target.float()
 
         tau = self.layer_taus.get(layer_idx, self.projection_tau)
+        knee = self.layer_knees.get(layer_idx, self.response_knee)
+        mod_bias = self.mod_biases.get(layer_idx, 0.0)
+        mod_beta = self.mod_beta
+
+        def _shape_coeffs(mat: torch.Tensor, coeffs: torch.Tensor) -> torch.Tensor:
+            if biases is not None:
+                coeffs = coeffs - biases
+            if self.projection_clamp == "relu":
+                coeffs = torch.clamp(coeffs - tau, min=0.0)
+                if knee > 0.0:
+                    coeffs = coeffs * (coeffs / (coeffs + knee))
+            if mod_vec is not None:
+                mdot = torch.matmul(mat, mod_vec) - mod_bias
+                if mod_beta == 0.0:
+                    m_scale = (mdot > 0.0).to(dtype=coeffs.dtype)
+                else:
+                    z = torch.clamp(mod_beta * mdot, min=-60.0, max=60.0)
+                    m_scale = torch.sigmoid(z)
+                coeffs = coeffs * m_scale.unsqueeze(-1)
+            return coeffs
+
+        def _restore_norm(
+            h_orig: torch.Tensor, h_new: torch.Tensor, eff_coeffs: torch.Tensor
+        ) -> torch.Tensor:
+            orig_norm = torch.linalg.vector_norm(h_orig, dim=-1, keepdim=True)
+            new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True)
+            fired = (eff_coeffs != 0).any(dim=-1, keepdim=True)
+            if fired.ndim < orig_norm.ndim:
+                fired = fired.unsqueeze(-2)
+            safe_new = torch.where(new_norm > 1e-6, new_norm, torch.ones_like(new_norm))
+            scale = orig_norm / safe_new
+            apply_mask = fired & (orig_norm > 1e-6) & (new_norm > 1e-6) & torch.isfinite(scale) & (scale > 0)
+            return torch.where(apply_mask, h_new * scale, h_new)
 
         if self.mode == "project":
             if h.ndim == 4 and dirs.shape[-1] == h.shape[2] * h.shape[3]:
                 # Stream-major concatenated multi-stream residual space (bsz, seq, S*H)
                 h_flat = h.reshape(h.shape[0], h.shape[1], -1)
-                coeffs = torch.matmul(h_flat, read_dirs.T)  # (bsz, seq, rank)
-                if biases is not None:
-                    coeffs = coeffs - biases
-                if self.projection_clamp == "relu":
-                    coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)
+                coeffs = _shape_coeffs(h_flat, torch.matmul(h_flat, read_dirs.T))
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)
                 h_new_flat = h_flat - delta
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h_flat, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h_new_flat, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h_new_flat = h_new_flat * (orig_norm / new_norm)
+                    h_new_flat = _restore_norm(h_flat, h_new_flat, eff_coeffs)
                 h = h_new_flat.reshape_as(h)
             elif h.ndim == 4 and self.stream_mode == "single":
                 # Stream 0 only on multi-stream hyper-connection residuals
                 h0 = h[:, :, 0, :]
-                coeffs = torch.matmul(h0, read_dirs.T)  # (bsz, seq, rank)
-                if biases is not None:
-                    coeffs = coeffs - biases
-                if self.projection_clamp == "relu":
-                    coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
+                coeffs = _shape_coeffs(h0, torch.matmul(h0, read_dirs.T))
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)  # (bsz, seq, hidden)
                 h0_new = h0 - delta
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h0, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h0_new, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h0_new = h0_new * (orig_norm / new_norm)
+                    h0_new = _restore_norm(h0, h0_new, eff_coeffs)
                 h = h.clone()
                 h[:, :, 0, :] = h0_new
             elif h.ndim == 4 and self.stream_mode != "per_stream":
                 # Canonical hyper-connection reduction: project mean over copies, broadcast to all
                 h_mean = h.mean(dim=2)
-                coeffs = torch.matmul(h_mean, read_dirs.T)  # (bsz, seq, rank)
-                if biases is not None:
-                    coeffs = coeffs - biases
-                if self.projection_clamp == "relu":
-                    coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)  # (bsz, seq, hidden)
+                coeffs = _shape_coeffs(h_mean, torch.matmul(h_mean, read_dirs.T))
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)  # (bsz, seq, hidden)
                 h_new = h - delta.unsqueeze(2)
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h_new = h_new * (orig_norm / new_norm)
+                    h_new = _restore_norm(h, h_new, eff_coeffs)
                 h = h_new
             else:
-                coeffs = torch.matmul(h, read_dirs.T)  # (..., rank)
-                if biases is not None:
-                    coeffs = coeffs - biases
-                if self.projection_clamp == "relu":
-                    coeffs = torch.clamp(coeffs - tau, min=0.0)
-                delta = torch.matmul(coeffs * alphas, dirs)
+                coeffs = _shape_coeffs(h, torch.matmul(h, read_dirs.T))
+                eff_coeffs = coeffs * alphas
+                delta = torch.matmul(eff_coeffs, dirs)
                 h_new = h - delta
                 if self.preserve_norm:
-                    orig_norm = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
-                    new_norm = torch.linalg.vector_norm(h_new, dim=-1, keepdim=True).clamp_min(1e-8)
-                    h_new = h_new * (orig_norm / new_norm)
+                    h_new = _restore_norm(h, h_new, eff_coeffs)
                 h = h_new
         else:
             offset = (alphas[:, None] * dirs).sum(dim=0)
@@ -913,12 +1314,50 @@ class ControlVector:
         return x
 
 
+def resolve_two_stage_gate_pos(
+    prompt_text: str | None,
+    tokenizer: Any | None,
+    prompt_len: int,
+    *,
+    add_bos: bool = False,
+) -> int:
+    """Resolve GLP v6 `gate_pos`, anchoring non-empty two-stage `<think>...</think>` turns back to `<think>\\n`."""
+    default_pos = max(0, prompt_len - 1)
+    if not prompt_text or tokenizer is None or prompt_len <= 1:
+        return default_pos
+    close_idx = prompt_text.rfind("</think>")
+    if close_idx < 0:
+        return default_pos
+    open_idx = prompt_text.rfind("<think>", 0, close_idx)
+    if open_idx < 0:
+        return default_pos
+    # Only anchor if `<think>...</think>` belongs to the final assistant turn (nothing substantial after `</think>`)
+    tail = prompt_text[close_idx + len("</think>") :]
+    if tail.strip():
+        return default_pos
+    inner = prompt_text[open_idx + len("<think>") : close_idx]
+    if not inner.strip():
+        # Empty `no_think` block (`<think>\n\n</think>\n\n`): keep at `T - 1`
+        return default_pos
+    prefix = prompt_text[: open_idx + len("<think>")]
+    if prompt_text[len(prefix) : len(prefix) + 1] == "\n":
+        prefix = prefix + "\n"
+    try:
+        ids = tokenizer.encode(prefix, add_bos=add_bos, encode_special_tokens=True, embeddings=[])
+        n_tok = int(ids.shape[-1]) if hasattr(ids, "shape") else len(ids)
+        if 1 <= n_tok < prompt_len:
+            return n_tok - 1
+    except Exception:
+        pass
+    return default_pos
+
+
 def has_active_control_vector(control_vectors: list[ControlVector | None] | None, layer_idx: int | None) -> bool:
-    """Fast check whether any sequence in the current batch steers `layer_idx`."""
+    """Fast check whether any sequence in the current batch steers or gates at `layer_idx`."""
     if not control_vectors or layer_idx is None:
         return False
     for cv in control_vectors:
-        if cv is not None and layer_idx in cv.layers:
+        if cv is not None and (layer_idx in cv.layers or (cv.has_gate and cv.gate_layer == layer_idx)):
             return True
     return False
 
@@ -928,19 +1367,48 @@ def apply_control_vectors_(
     layer_idx: int | None,
     control_vectors: list[ControlVector | None] | None,
     steer_from_pos: int = 0,
+    gate_scales: list[float] | None = None,
+    gate_positions: list[int | None] | None = None,
 ) -> torch.Tensor:
-    """Apply per-sequence control vectors to residual tensor `x` across a batch."""
+    """Apply per-sequence control vectors to residual tensor `x` across a batch.
+
+    Enforces GLP v6 gate-before-steer ordering: whenever `cv.gate_layer == layer_idx` and
+    `gate_positions[b]` is in-range, evaluates `cv.eval_gate` BEFORE steering `layer_idx`
+    and writes the latched scalar into `gate_scales[b]`.
+    """
     if not control_vectors or layer_idx is None:
         return x
+    bsz = x.shape[0]
+    n_seq = min(bsz, len(control_vectors))
+
+    # 1. GLP v6 gate-before-steer evaluation (mutates gate_scales in place)
+    if gate_positions is not None and gate_scales is not None:
+        for b in range(n_seq):
+            cv = control_vectors[b]
+            if cv is None or not cv.has_gate or cv.gate_layer != layer_idx:
+                continue
+            gpos = gate_positions[b] if b < len(gate_positions) else None
+            if gpos is not None and 0 <= gpos < int(x.shape[1]):
+                gate_scales[b] = cv.eval_gate(x[b : b + 1], gpos)
+
+    # 2. Fast batched path when all sequences share one vector & identical gate_scale
     first = control_vectors[0]
-    if len(control_vectors) == 1 or all(cv is first for cv in control_vectors):
-        if first is not None and layer_idx in first.layers:
-            first.apply_layer_(x, layer_idx, steer_from_pos=steer_from_pos)
+    first_g = gate_scales[0] if (gate_scales is not None and len(gate_scales) > 0) else 1.0
+    same_cv = len(control_vectors) == 1 or all(cv is first for cv in control_vectors[:n_seq])
+    same_g = gate_scales is None or all(
+        (gate_scales[b] if b < len(gate_scales) else 1.0) == first_g for b in range(n_seq)
+    )
+    if same_cv and same_g:
+        if first is not None and layer_idx in first.layers and first_g != 0.0:
+            first.apply_layer_(x, layer_idx, steer_from_pos=steer_from_pos, gate_scale=first_g)
         return x
 
-    bsz = x.shape[0]
-    for b in range(min(bsz, len(control_vectors))):
+    # 3. Per-sequence path for mixed vectors or heterogeneous latched gate scales
+    for b in range(n_seq):
         cv = control_vectors[b]
-        if cv is not None and layer_idx in cv.layers:
-            cv.apply_layer_(x[b : b + 1], layer_idx, steer_from_pos=steer_from_pos)
+        if cv is None or layer_idx not in cv.layers:
+            continue
+        g = gate_scales[b] if (gate_scales is not None and b < len(gate_scales)) else 1.0
+        if g != 0.0:
+            cv.apply_layer_(x[b : b + 1], layer_idx, steer_from_pos=steer_from_pos, gate_scale=g)
     return x

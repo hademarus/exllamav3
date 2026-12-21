@@ -264,7 +264,11 @@ class TransformerBlock(Module):
                         backend.all_reduce(ar_t, ar_c)
             else:
                 y = self.attn.forward(y, params)
-            if params.get("prefill") and not export_state:
+            if (
+                params.get("prefill")
+                and not export_state
+                and not (active_cvec and params.get("control_vector_gate_positions") is not None)
+            ):
                 return x
             if y_resid_ar is None:
                 if self.attn_resid_scalar is not None:
@@ -392,6 +396,8 @@ class TransformerBlock(Module):
                 eff_layer_idx,
                 cvecs,
                 steer_from_pos=int(params.get("control_vector_from_pos", 0)),
+                gate_scales=params.get("control_vector_gate_scales"),
+                gate_positions=params.get("control_vector_gate_positions"),
             )
 
         return to2(x, out_dtype, self.out_dtype)
