@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .cache import CacheLayer_quant
-from .control_vector import ControlVector
+from .control_vector import ControlVector, resolve_two_stage_gate_pos
 
 SUPPORTED_CAPTURE_SITES = ("residual_stream_post_layer",)
 
@@ -198,6 +198,12 @@ def capture_hidden_states(
                 and ids.shape[1] > 1
             ):
                 params["control_vector_from_pos"] = int(ids.shape[1]) - 1
+            if any(getattr(cv, "has_gate", False) for cv in cvecs):
+                gpos = resolve_two_stage_gate_pos(
+                    prompt, tokenizer, int(ids.shape[1]), add_bos=add_bos
+                )
+                params["control_vector_gate_scales"] = [0.0]
+                params["control_vector_gate_positions"] = [gpos]
         if n_prev:
             params["prev_ids"] = torch.full((1, n_prev), -1, dtype=torch.long)
 
@@ -285,6 +291,12 @@ def teacher_forced_logprobs(
             and prompt_ids.shape[1] > 1
         ):
             params["control_vector_from_pos"] = int(prompt_ids.shape[1]) - 1
+        if getattr(control_vector, "has_gate", False):
+            gpos = resolve_two_stage_gate_pos(
+                prompt, tokenizer, int(prompt_ids.shape[1]), add_bos=add_bos
+            )
+            params["control_vector_gate_scales"] = [0.0]
+            params["control_vector_gate_positions"] = [gpos]
     n_prev = int(model.caps.get("prev_ids", 0))
     if n_prev:
         params["prev_ids"] = torch.full((1, n_prev), -1, dtype=torch.long)

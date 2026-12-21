@@ -174,6 +174,10 @@ class Job:
         self.serial_number = None
         self.identifier = identifier
         self.control_vector = control_vector
+        self._cvec_has_gate = bool(control_vector is not None and getattr(control_vector, "has_gate", False))
+        self._cvec_gate_scale: float = 0.0 if self._cvec_has_gate else 1.0
+        self._cvec_gate_latched: bool = not self._cvec_has_gate
+        self._cvec_gate_pos: int | None = None
         self.cache_salt = cache_salt
         effective_salt = cache_salt
         if control_vector is not None:
@@ -1650,12 +1654,50 @@ class Job:
                     "inv_freq": self.alt_rope_freqs,
                     "mm_span_prefix": mm_span_prefix,
                 }
-                if (
-                    self.control_vector is not None
-                    and getattr(self.control_vector, "apply_scope", "all") != "decode_only"
-                ):
-                    params["control_vectors"] = [self.control_vector]
                 gen = self.generator
+                cvec_gate_in_chunk = False
+                if self.control_vector is not None:
+                    if self._cvec_has_gate:
+                        if self._cvec_gate_pos is None:
+                            tok = getattr(gen, "tokenizer", None)
+                            prompt_len = len(seq.sequence_ids)
+                            anchor_pos = max(0, prompt_len - 1)
+                            if tok is not None and prompt_len > 1:
+                                try:
+                                    from ..control_vector import resolve_two_stage_gate_pos
+                                    ptxt = tok.decode(seq.sequence_ids.torch(), decode_special_tokens=True)
+                                    if isinstance(ptxt, list):
+                                        ptxt = ptxt[0] if ptxt else ""
+                                    anchor_pos = resolve_two_stage_gate_pos(ptxt, tok, prompt_len)
+                                except Exception:
+                                    anchor_pos = max(0, prompt_len - 1)
+                            self._cvec_gate_pos = anchor_pos
+                            gate_cache = getattr(gen, "_cvec_gate_cache", None)
+                            if gate_cache is not None and anchor_pos < prompt_len - 1:
+                                prefix_key = (
+                                    getattr(self.control_vector, "runtime_digest", ""),
+                                    tuple(seq.sequence_ids.torch_slice(0, anchor_pos + 1)[0].tolist()),
+                                )
+                                if prefix_key in gate_cache:
+                                    self._cvec_gate_scale = float(gate_cache[prefix_key])
+                                    self._cvec_gate_latched = True
+                        if not self._cvec_gate_latched and self._cvec_gate_pos is not None:
+                            if prefill_start <= self._cvec_gate_pos < prefill_end:
+                                cvec_gate_in_chunk = True
+                                params["control_vectors"] = [self.control_vector]
+                                params["control_vector_gate_scales"] = [self._cvec_gate_scale]
+                                params["control_vector_gate_positions"] = [self._cvec_gate_pos - prefill_start]
+                                if getattr(self.control_vector, "apply_scope", "all") == "decode_only":
+                                    params["control_vector_from_pos"] = prefill_end
+                        elif (
+                            self._cvec_gate_latched
+                            and self._cvec_gate_scale != 0.0
+                            and getattr(self.control_vector, "apply_scope", "all") != "decode_only"
+                        ):
+                            params["control_vectors"] = [self.control_vector]
+                            params["control_vector_gate_scales"] = [self._cvec_gate_scale]
+                    elif getattr(self.control_vector, "apply_scope", "all") != "decode_only":
+                        params["control_vectors"] = [self.control_vector]
                 if gen.prev_ids:
                     params["prev_ids"] = prev_ids([seq], [prefill_start], gen.prev_ids)
                 dm = gen.draft_model
@@ -1673,13 +1715,18 @@ class Job:
                 then = None
                 if dm:
                     then = partial(self.update_draft_from_prefill, seq, prefill_ids, prefill_start, prefill_end)
-                if gen.pipeline is not None and len(self.sequences) == 1:
+                if gen.pipeline is not None and len(self.sequences) == 1 and not cvec_gate_in_chunk:
                     gen.pipeline.prefill(prefill_ids, params, self, to_output, then)
                 else:
                     if to_output:
                         gen.model.forward(input_ids = prefill_ids, params = params)
                     else:
                         gen.model.prefill(input_ids = prefill_ids, params = params)
+                    if cvec_gate_in_chunk:
+                        gs = params.get("control_vector_gate_scales")
+                        if gs:
+                            self._cvec_gate_scale = float(gs[0])
+                        self._cvec_gate_latched = True
                     if then is not None:
                         then(params)
 

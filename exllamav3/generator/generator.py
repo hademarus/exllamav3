@@ -1909,16 +1909,59 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        cvec_gate_jobs: list[tuple[int, Any, Any]] = []
         if any(getattr(job, "control_vector", None) is not None for job in batch_jobs):
-            params["control_vectors"] = [
-                getattr(job, "control_vector", None)
-                for job in batch_jobs
-                for _ in job.sequences
-            ]
+            cvecs_batch = []
+            gate_scales: list[float] = []
+            gate_positions: list[int | None] = []
+            any_gated = False
+            for job in batch_jobs:
+                cv = getattr(job, "control_vector", None)
+                has_g = bool(cv is not None and getattr(cv, "has_gate", False))
+                if has_g:
+                    any_gated = True
+                for seq in job.sequences:
+                    idx = len(cvecs_batch)
+                    cvecs_batch.append(cv)
+                    if has_g:
+                        g_scale = float(getattr(job, "_cvec_gate_scale", 0.0))
+                        g_latched = bool(getattr(job, "_cvec_gate_latched", False))
+                        gate_scales.append(g_scale)
+                        if not g_latched:
+                            gate_positions.append(0)
+                            cvec_gate_jobs.append((idx, job, seq))
+                        else:
+                            gate_positions.append(None)
+                    else:
+                        gate_scales.append(1.0)
+                        gate_positions.append(None)
+            params["control_vectors"] = cvecs_batch
+            if any_gated:
+                params["control_vector_gate_scales"] = gate_scales
+                if cvec_gate_jobs:
+                    params["control_vector_gate_positions"] = gate_positions
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,
         )
+        if cvec_gate_jobs:
+            latched_scales = params.get("control_vector_gate_scales") or []
+            if not hasattr(self, "_cvec_gate_cache"):
+                self._cvec_gate_cache: dict[tuple[str, tuple[int, ...]], float] = {}
+            for idx, job, seq in cvec_gate_jobs:
+                if idx < len(latched_scales):
+                    g_val = float(latched_scales[idx])
+                    job._cvec_gate_scale = g_val
+                    job._cvec_gate_latched = True
+                    cv = getattr(job, "control_vector", None)
+                    if cv is not None and len(seq.sequence_ids) > 0:
+                        if len(self._cvec_gate_cache) >= 64:
+                            self._cvec_gate_cache.pop(next(iter(self._cvec_gate_cache)))
+                        prefix_key = (
+                            getattr(cv, "runtime_digest", ""),
+                            tuple(seq.sequence_ids.torch()[0].tolist()),
+                        )
+                        self._cvec_gate_cache[prefix_key] = g_val
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
