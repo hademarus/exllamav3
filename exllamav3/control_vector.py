@@ -47,7 +47,13 @@ _VALID_HOOK_POINTS = frozenset(
         "hc_fold_pre_engram",
     }
 )
-_SUPPORTED_APPLY_HOOKS = frozenset({"residual_stream_post_layer"})
+_SUPPORTED_APPLY_HOOKS = frozenset(
+    {
+        "residual_stream_post_layer",
+        "attn_out_pre_residual",
+        "ffn_out_pre_residual",
+    }
+)
 
 
 class ControlVectorError(ValueError):
@@ -1352,13 +1358,26 @@ def resolve_two_stage_gate_pos(
     return default_pos
 
 
-def has_active_control_vector(control_vectors: list[ControlVector | None] | None, layer_idx: int | None) -> bool:
+def has_active_control_vector(
+    control_vectors: list[ControlVector | None] | None,
+    layer_idx: int | None,
+    *,
+    hook_point: str | None = None,
+) -> bool:
     """Fast check whether any sequence in the current batch steers or gates at `layer_idx`."""
     if not control_vectors or layer_idx is None:
         return False
     for cv in control_vectors:
-        if cv is not None and (layer_idx in cv.layers or (cv.has_gate and cv.gate_layer == layer_idx)):
-            return True
+        if cv is None:
+            continue
+        if hook_point is None:
+            if layer_idx in cv.layers or (cv.has_gate and cv.gate_layer == layer_idx):
+                return True
+        else:
+            if hook_point == "residual_stream_post_layer" and cv.has_gate and cv.gate_layer == layer_idx:
+                return True
+            if cv.hook_point == hook_point and layer_idx in cv.layers:
+                return True
     return False
 
 
@@ -1369,20 +1388,22 @@ def apply_control_vectors_(
     steer_from_pos: int = 0,
     gate_scales: list[float] | None = None,
     gate_positions: list[int | None] | None = None,
+    *,
+    hook_point: str = "residual_stream_post_layer",
 ) -> torch.Tensor:
-    """Apply per-sequence control vectors to residual tensor `x` across a batch.
+    """Apply per-sequence control vectors to tensor `x` across a batch at `hook_point`.
 
-    Enforces GLP v6 gate-before-steer ordering: whenever `cv.gate_layer == layer_idx` and
-    `gate_positions[b]` is in-range, evaluates `cv.eval_gate` BEFORE steering `layer_idx`
-    and writes the latched scalar into `gate_scales[b]`.
+    Enforces GLP v6 gate-before-steer ordering: whenever `hook_point == 'residual_stream_post_layer'`,
+    `cv.gate_layer == layer_idx`, and `gate_positions[b]` is in-range, evaluates `cv.eval_gate`
+    BEFORE steering `layer_idx` and writes the latched scalar into `gate_scales[b]`.
     """
     if not control_vectors or layer_idx is None:
         return x
     bsz = x.shape[0]
     n_seq = min(bsz, len(control_vectors))
 
-    # 1. GLP v6 gate-before-steer evaluation (mutates gate_scales in place)
-    if gate_positions is not None and gate_scales is not None:
+    # 1. GLP v6 gate-before-steer evaluation (mutates gate_scales in place on post-layer residual)
+    if hook_point == "residual_stream_post_layer" and gate_positions is not None and gate_scales is not None:
         for b in range(n_seq):
             cv = control_vectors[b]
             if cv is None or not cv.has_gate or cv.gate_layer != layer_idx:
@@ -1399,14 +1420,19 @@ def apply_control_vectors_(
         (gate_scales[b] if b < len(gate_scales) else 1.0) == first_g for b in range(n_seq)
     )
     if same_cv and same_g:
-        if first is not None and layer_idx in first.layers and first_g != 0.0:
+        if (
+            first is not None
+            and first.hook_point == hook_point
+            and layer_idx in first.layers
+            and first_g != 0.0
+        ):
             first.apply_layer_(x, layer_idx, steer_from_pos=steer_from_pos, gate_scale=first_g)
         return x
 
     # 3. Per-sequence path for mixed vectors or heterogeneous latched gate scales
     for b in range(n_seq):
         cv = control_vectors[b]
-        if cv is None or layer_idx not in cv.layers:
+        if cv is None or cv.hook_point != hook_point or layer_idx not in cv.layers:
             continue
         g = gate_scales[b] if (gate_scales is not None and b < len(gate_scales)) else 1.0
         if g != 0.0:
