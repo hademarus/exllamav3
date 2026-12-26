@@ -180,11 +180,20 @@ class TransformerBlock(Module):
 
         # Control vectors apply only to trunk decoder blocks (skip draft/MTP heads)
         cvecs = params.get("control_vectors")
+        is_trunk = "mtp" not in self.key.lower() and not params.get("is_draft")
         active_cvec = (
             cvecs is not None
-            and "mtp" not in self.key.lower()
-            and not params.get("is_draft")
+            and is_trunk
             and has_active_control_vector(cvecs, eff_layer_idx)
+        )
+        active_attn_cvec = (
+            active_cvec and has_active_control_vector(cvecs, eff_layer_idx, hook_point="attn_out_pre_residual")
+        )
+        active_ffn_cvec = (
+            active_cvec and has_active_control_vector(cvecs, eff_layer_idx, hook_point="ffn_out_pre_residual")
+        )
+        active_res_cvec = (
+            active_cvec and has_active_control_vector(cvecs, eff_layer_idx, hook_point="residual_stream_post_layer")
         )
 
         # Opt-in hidden-state capture for trunk decoder blocks
@@ -247,6 +256,7 @@ class TransformerBlock(Module):
                 getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
                 self.attn.tp_reduce and self.attn.tp_owner is None and
                 self.attn.device == self.device and
+                not active_attn_cvec and
                 not self.attn_hc and self.attn_resid_scalar is None and self.attn_post_norm is None and
                 not params.get("prefill") and
                 self.mlp is not None and not self.mlp_hc and isinstance(self.mlp_norm, RMSNorm) and
@@ -282,6 +292,16 @@ class TransformerBlock(Module):
                 and not (active_cvec and params.get("control_vector_gate_positions") is not None)
             ):
                 return x
+            if active_attn_cvec and y_resid_ar is None:
+                apply_control_vectors_(
+                    y,
+                    eff_layer_idx,
+                    cvecs,
+                    steer_from_pos=int(params.get("control_vector_from_pos", 0)),
+                    gate_scales=params.get("control_vector_gate_scales"),
+                    gate_positions=params.get("control_vector_gate_positions"),
+                    hook_point="attn_out_pre_residual",
+                )
             if y_resid_ar is None:
                 if self.attn_resid_scalar is not None:
                     y *= self.attn_resid_scalar
@@ -342,6 +362,16 @@ class TransformerBlock(Module):
                     params["resid_pending_ar"] = ar_c
                     return x
                 backend.all_reduce(ar_t, ar_c)
+            if active_ffn_cvec:
+                apply_control_vectors_(
+                    y,
+                    eff_layer_idx,
+                    cvecs,
+                    steer_from_pos=int(params.get("control_vector_from_pos", 0)),
+                    gate_scales=params.get("control_vector_gate_scales"),
+                    gate_positions=params.get("control_vector_gate_positions"),
+                    hook_point="ffn_out_pre_residual",
+                )
             if self.mlp_resid_scalar is not None:
                 y *= self.mlp_resid_scalar
             if self.mlp_hc:
@@ -397,7 +427,7 @@ class TransformerBlock(Module):
             hc_flush(params)
             x *= self.layer_scalar_f
 
-        if active_cvec:
+        if active_res_cvec:
             hc_flush(params)
             # Block attention-residual stacks store the active running state in slot 0
             # (slots 1.. are frozen block states and previous-pass loop messages)
@@ -410,6 +440,7 @@ class TransformerBlock(Module):
                 steer_from_pos=int(params.get("control_vector_from_pos", 0)),
                 gate_scales=params.get("control_vector_gate_scales"),
                 gate_positions=params.get("control_vector_gate_positions"),
+                hook_point="residual_stream_post_layer",
             )
 
         if active_capture:
