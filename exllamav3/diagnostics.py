@@ -17,7 +17,12 @@ import torch.nn.functional as F
 from .cache import CacheLayer_quant
 from .control_vector import ControlVector, resolve_two_stage_gate_pos
 
-SUPPORTED_CAPTURE_SITES = ("residual_stream_post_layer",)
+SUPPORTED_CAPTURE_SITES = (
+    "residual_stream_post_layer",
+    "attn_out_pre_residual",
+    "ffn_out_pre_residual",
+    "router_logits",
+)
 
 
 class CaptureContext:
@@ -50,6 +55,9 @@ class CaptureContext:
         if layer_idx is None or layer_idx < 0:
             return False
         return self.layers is None or layer_idx in self.layers
+
+    def wants_site(self, layer_idx: int | None, site: str) -> bool:
+        return site in self.sites and self.should_capture(layer_idx)
 
     def record(self, layer_idx: int, site: str, x: torch.Tensor) -> None:
         if site not in self.sites:

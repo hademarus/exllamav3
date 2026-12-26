@@ -1159,8 +1159,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
         eshape = x.shape[:-1] + (self.expert_size,)
 
+        capture_ctx = params.get("capture_ctx")
+        diag_layer_idx = params.get("_diag_layer_idx")
+        want_router_cap = (
+            capture_ctx is not None
+            and diag_layer_idx is not None
+            and capture_ctx.wants_site(diag_layer_idx, "router_logits")
+        )
+
         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
-        if bsz <= self._bszn_max() and self.bc_routable is not False:
+        if bsz <= self._bszn_max() and self.bc_routable is not False and not want_router_cap:
             if self.bc_routable is None:
                 self.bc_routable = self._bc_route_arm()
             if (
@@ -1192,6 +1200,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             z = y
 
         if self.routing_gate is not None:
+            if want_router_cap:
+                raw_logits = self.routing_gate.forward(z, params, out_dtype = torch.float)
+                capture_ctx.record(
+                    diag_layer_idx,
+                    "router_logits",
+                    raw_logits.view(x.shape[0], x.shape[1], -1),
+                )
             selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
             if params.get("activate_all_experts") and "capture_qmaps" in params:
                 selected_experts, routing_weights = \

@@ -257,6 +257,7 @@ class TransformerBlock(Module):
                 self.attn.tp_reduce and self.attn.tp_owner is None and
                 self.attn.device == self.device and
                 not active_attn_cvec and
+                not (active_capture and capture_ctx.wants_site(eff_layer_idx, "attn_out_pre_residual")) and
                 not self.attn_hc and self.attn_resid_scalar is None and self.attn_post_norm is None and
                 not params.get("prefill") and
                 self.mlp is not None and not self.mlp_hc and isinstance(self.mlp_norm, RMSNorm) and
@@ -302,6 +303,8 @@ class TransformerBlock(Module):
                     gate_positions=params.get("control_vector_gate_positions"),
                     hook_point="attn_out_pre_residual",
                 )
+            if active_capture and y_resid_ar is None and capture_ctx.wants_site(eff_layer_idx, "attn_out_pre_residual"):
+                capture_ctx.record(eff_layer_idx, "attn_out_pre_residual", y)
             if y_resid_ar is None:
                 if self.attn_resid_scalar is not None:
                     y *= self.attn_resid_scalar
@@ -346,15 +349,22 @@ class TransformerBlock(Module):
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             )
             deferred_mlp = None
-            if can_defer_mlp_ar:
-                backend.arm_defer_all_reduce(True)
-                try:
+            want_router_cap = active_capture and capture_ctx.wants_site(eff_layer_idx, "router_logits")
+            if want_router_cap:
+                params["_diag_layer_idx"] = eff_layer_idx
+            try:
+                if can_defer_mlp_ar:
+                    backend.arm_defer_all_reduce(True)
+                    try:
+                        y = self.mlp.forward(y, params)
+                    finally:
+                        backend.arm_defer_all_reduce(False)
+                    deferred_mlp = backend.take_deferred_all_reduce()
+                else:
                     y = self.mlp.forward(y, params)
-                finally:
-                    backend.arm_defer_all_reduce(False)
-                deferred_mlp = backend.take_deferred_all_reduce()
-            else:
-                y = self.mlp.forward(y, params)
+            finally:
+                if want_router_cap:
+                    params.pop("_diag_layer_idx", None)
             if deferred_mlp is not None:
                 ar_t, ar_c = deferred_mlp
                 if ar_t is y and y.shape == x.shape and backend.can_direct_all_reduce(y):
@@ -372,6 +382,8 @@ class TransformerBlock(Module):
                     gate_positions=params.get("control_vector_gate_positions"),
                     hook_point="ffn_out_pre_residual",
                 )
+            if active_capture and capture_ctx.wants_site(eff_layer_idx, "ffn_out_pre_residual"):
+                capture_ctx.record(eff_layer_idx, "ffn_out_pre_residual", y)
             if self.mlp_resid_scalar is not None:
                 y *= self.mlp_resid_scalar
             if self.mlp_hc:
