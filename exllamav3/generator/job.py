@@ -1476,6 +1476,32 @@ class Job:
 
             cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
 
+            # Resolve GLP v6 gate anchor position & cached gate scale BEFORE KV prefix skipping
+            # so a warm KV cache hit can never silently jump past an unlatched gate anchor.
+            if self._cvec_has_gate and self._cvec_gate_pos is None:
+                tok = getattr(self.generator, "tokenizer", None)
+                prompt_len = len(seq.sequence_ids)
+                anchor_pos = max(0, prompt_len - 1)
+                if tok is not None and prompt_len > 1:
+                    try:
+                        from ..control_vector import resolve_two_stage_gate_pos
+                        ptxt = tok.decode(seq.sequence_ids.torch(), decode_special_tokens=True)
+                        if isinstance(ptxt, list):
+                            ptxt = ptxt[0] if ptxt else ""
+                        anchor_pos = resolve_two_stage_gate_pos(ptxt, tok, prompt_len)
+                    except Exception:
+                        anchor_pos = max(0, prompt_len - 1)
+                self._cvec_gate_pos = anchor_pos
+                gate_cache = getattr(self.generator, "_cvec_gate_cache", None)
+                if gate_cache is not None:
+                    prefix_key = (
+                        getattr(self.control_vector, "runtime_digest", ""),
+                        tuple(seq.sequence_ids.torch_slice(0, anchor_pos + 1)[0].tolist()),
+                    )
+                    if prefix_key in gate_cache:
+                        self._cvec_gate_scale = float(gate_cache[prefix_key])
+                        self._cvec_gate_latched = True
+
             prefill_start = seq.kv_position
             prefill_end = seq.kv_position + self.generator.max_chunk_size
             prefill_end = (prefill_end // PAGE_SIZE) * PAGE_SIZE
@@ -1490,6 +1516,13 @@ class Job:
             p1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
             for local_idx in range(p0, p1):
                 if 0 <= cp_pos <= seq.kv_position:
+                    break
+                if (
+                    self._cvec_has_gate
+                    and not self._cvec_gate_latched
+                    and self._cvec_gate_pos is not None
+                    and (local_idx + 1) * PAGE_SIZE > self._cvec_gate_pos
+                ):
                     break
                 page = seq.allocated_pages[local_idx]
                 if page.kv_position == PAGE_SIZE:
@@ -1543,6 +1576,14 @@ class Job:
                 # the post-final-norm carry state. Partial-page reuse must not consume that token.
                 if self.generator.mtp_draft and prefill_end == len(seq.sequence_ids) - 1:
                     best_match = min(best_match, prefill_ids.shape[-1] - 1)
+                # GLP v6 unlatched gate anchor must not be skipped by partial-page KV reuse.
+                if (
+                    self._cvec_has_gate
+                    and not self._cvec_gate_latched
+                    and self._cvec_gate_pos is not None
+                    and prefill_start <= self._cvec_gate_pos < prefill_end
+                ):
+                    best_match = min(best_match, max(0, self._cvec_gate_pos - prefill_start))
 
                 if best_match_page and best_match > 1:
                     # The page may be another job's, with its chunk still in flight
@@ -1673,7 +1714,7 @@ class Job:
                                     anchor_pos = max(0, prompt_len - 1)
                             self._cvec_gate_pos = anchor_pos
                             gate_cache = getattr(gen, "_cvec_gate_cache", None)
-                            if gate_cache is not None and anchor_pos < prompt_len - 1:
+                            if gate_cache is not None:
                                 prefix_key = (
                                     getattr(self.control_vector, "runtime_digest", ""),
                                     tuple(seq.sequence_ids.torch_slice(0, anchor_pos + 1)[0].tolist()),
@@ -1727,6 +1768,16 @@ class Job:
                         if gs:
                             self._cvec_gate_scale = float(gs[0])
                         self._cvec_gate_latched = True
+                        if self._cvec_gate_pos is not None:
+                            if not hasattr(gen, "_cvec_gate_cache"):
+                                gen._cvec_gate_cache = {}
+                            if len(gen._cvec_gate_cache) >= 256:
+                                gen._cvec_gate_cache.pop(next(iter(gen._cvec_gate_cache)))
+                            prefix_key = (
+                                getattr(self.control_vector, "runtime_digest", ""),
+                                tuple(seq.sequence_ids.torch_slice(0, self._cvec_gate_pos + 1)[0].tolist()),
+                            )
+                            gen._cvec_gate_cache[prefix_key] = float(self._cvec_gate_scale)
                     if then is not None:
                         then(params)
 
